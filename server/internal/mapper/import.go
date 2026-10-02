@@ -3,6 +3,7 @@ package mapper
 import (
 	"crypto/tls"
 	"fmt"
+	"html"
 	"net"
 	"sort"
 	"strconv"
@@ -19,7 +20,7 @@ import (
 // 这是「IP 进入空间测绘后自动扩展出 Domain/Port/Service/URL/Web」的核心落库逻辑。
 // roots 非空时做域名一致性校验：测绘带回的杂域名（如 IP 上绑定的其他单位域名）不入库，
 // 其 IP/端口维度资产保留；URL host 为杂域名时该 Web 资产同样丢弃。
-func Import(st *store.Store, projectID, taskID int64, recs []Record, roots []string, fpIgnored []string) (newIPs, newDomains, newPorts, newWebs int) {
+func Import(st *store.Store, projectID, taskID int64, recs []Record, roots []string, fpIgnored, fpServers, fpTechs []string) (newIPs, newDomains, newPorts, newWebs int) {
 	rejected := map[string]bool{}
 	for _, r := range recs {
 		if r.IP == "" && r.URL == "" && r.Domain == "" {
@@ -35,6 +36,8 @@ func Import(st *store.Store, projectID, taskID int64, recs []Record, roots []str
 		if r.URL != "" && store.FPAssetIgnored(fpIgnored, "web", r.URL) {
 			continue
 		}
+		// 服务器类型/技术栈过滤：Web 的 Server 头或技术指纹命中配置类型则该 Web 不入库（含合成路径）
+		serverBlocked := store.FPServerIgnored(fpServers, r.Server) || store.FPTechIgnored(fpTechs, r.Fingerprint)
 		// 域名一致性校验（从后往前逐标签比对；roots 空则放行）
 		if r.Domain != "" && !store.DomainMatchesApex(r.Domain, roots) {
 			rejected[r.Domain] = true
@@ -86,28 +89,31 @@ func Import(st *store.Store, projectID, taskID int64, recs []Record, roots []str
 			}
 		}
 		// Web 资产 + URL 资产池
-		if r.URL == "" {
-			// 测绘记录未携带 URL（FOFA 纯 IP 记录的 host 字段为空）时按 HTTP 服务特征合成，
-			// 避免"端口已入库而 Web 资产缺失"（Quake/Shodan 解析器自带拼接，此兜底覆盖全部来源）
-			r.URL = synthesizeWebURL(r)
-		}
+		if !serverBlocked {
+			if r.URL == "" {
+				// 测绘记录未携带 URL（FOFA 纯 IP 记录的 host 字段为空）时按 HTTP 服务特征合成，
+				// 避免"端口已入库而 Web 资产缺失"（Quake/Shodan 解析器自带拼接，此兜底覆盖全部来源）
+				r.URL = synthesizeWebURL(r)
+			}
 		if r.URL != "" {
 			r.URL = NormalizeURL(r.URL, r.Port)
+			r.Title = html.UnescapeString(r.Title) // 测绘平台返回的标题常含 HTML 实体（&#8211; &amp; 等），入库前按文本语义解码
 			webID, isNew, err := st.UpsertWeb(model.AssetWeb{
 				ProjectID: projectID, URL: r.URL, IP: r.IP, Domain: r.Domain, Port: r.Port,
 				Protocol: schemeOf(r.URL), Title: r.Title, Server: r.Server,
 				Tech: r.Fingerprint, Source: r.Provider,
 			})
-			if err == nil {
-				if isNew {
-					newWebs++
-					st.AddChange(model.AssetChange{ProjectID: projectID, TaskID: taskID, AssetType: "web", Asset: r.URL, Change: "add", Detail: r.Title})
-					// 测绘导入的新增 Web 资产交实时漏洞扫描器异步执行
-					if newWebHandler != nil {
-						newWebHandler(projectID, r.URL)
+				if err == nil {
+					if isNew {
+						newWebs++
+						st.AddChange(model.AssetChange{ProjectID: projectID, TaskID: taskID, AssetType: "web", Asset: r.URL, Change: "add", Detail: r.Title})
+						// 测绘导入的新增 Web 资产交实时漏洞扫描器异步执行
+						if newWebHandler != nil {
+							newWebHandler(projectID, r.URL)
+						}
 					}
+					st.UpsertURL(model.AssetURL{ProjectID: projectID, WebID: webID, URL: r.URL, Source: r.Provider})
 				}
-				st.UpsertURL(model.AssetURL{ProjectID: projectID, WebID: webID, URL: r.URL, Source: r.Provider})
 			}
 		}
 	}

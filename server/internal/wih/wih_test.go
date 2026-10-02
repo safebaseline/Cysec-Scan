@@ -1,6 +1,9 @@
 package wih
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestDefaultRulesCompile(t *testing.T) {
 	st := DefaultSettings()
@@ -68,8 +71,8 @@ func TestNormalize(t *testing.T) {
 	st.MaxJSPerSite = -1
 	st.Rules = append(st.Rules, Rule{ID: "bad", Pattern: "([unclosed"}, Rule{ID: "", Pattern: "x"}, DefaultSettings().Rules[0])
 	st.Normalize()
-	if st.MaxJSPerSite != defaultMaxJS {
-		t.Errorf("MaxJSPerSite 应被修正为默认值")
+	if st.MaxJSPerSite != 0 {
+		t.Errorf("负值 MaxJSPerSite 应归一为 0（无上限）")
 	}
 	for _, r := range st.Rules {
 		if r.ID == "bad" {
@@ -113,5 +116,30 @@ func TestExtractJSLinks(t *testing.T) {
 	// limit 生效
 	if links := ExtractJSLinks("https://www.example.com/", body, 1); len(links) != 1 {
 		t.Errorf("limit 未生效")
+	}
+	// limit=0 / 负值：无上限，全量返回
+	big := ""
+	for i := 0; i < 30; i++ {
+		big += fmt.Sprintf("<script src=\"/js/f%d.js\"></script>", i)
+	}
+	if all := ExtractJSLinks("http://x/", big, 0); len(all) != 30 {
+		t.Errorf("limit=0 应无上限返回全部 30 个, got %d", len(all))
+	}
+	if neg := ExtractJSLinks("http://x/", big, -3); len(neg) != 30 {
+		t.Errorf("负值应视同无上限, got %d", len(neg))
+	}
+}
+
+// LooksLikeText：仅文本类内容参与匹配
+func TestLooksLikeText(t *testing.T) {
+	for _, ct := range []string{"application/javascript", "text/html; charset=utf-8", "application/json", ""} {
+		if !LooksLikeText(ct) {
+			t.Errorf("%q 应视为文本", ct)
+		}
+	}
+	for _, ct := range []string{"image/png", "application/octet-stream", "font/woff2"} {
+		if LooksLikeText(ct) {
+			t.Errorf("%q 不应视为文本", ct)
+		}
 	}
 }

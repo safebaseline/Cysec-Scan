@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"crypto/tls"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -91,7 +92,8 @@ func extractTitle(body string) string {
 	if len(m) < 2 {
 		return ""
 	}
-	t := strings.TrimSpace(m[1])
+	// 标题按 HTML 文本语义解码实体（&#8211; &amp; &nbsp; 等——不少 CMS 在 title 里写实体，正则提取后原样残留）
+	t := strings.TrimSpace(html.UnescapeString(m[1]))
 	if r := []rune(t); len(r) > 200 { // 按 rune 截断，避免中文标题从多字节字符中间切断产生非法 UTF-8
 		t = string(r[:200])
 	}

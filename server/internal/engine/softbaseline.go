@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -90,9 +91,18 @@ func ResetSoftBaselineCache() {
 }
 
 // isSoft404Response 判断命中响应是否与基准不可区分（响应无路径区分度）。
-// raw 为完整 HTTP 报文（含状态行与头部）；取空行后的正文比对指纹。
+// raw 为完整 HTTP 报文（含状态行与头部）；状态码与基准一致时比对正文指纹。
+// 基准不限 200：WAF/拦截页对任意路径返回同一 403/404 页面的站点同样无路径区分度，
+// 命中该页面的检出一律抑制（真实漏洞响应必然与随机路径响应不同）。
 func isSoft404Response(raw string, b softBaseline) bool {
-	if !b.ok || b.status != 200 || raw == "" {
+	if !b.ok || raw == "" {
+		return false
+	}
+	statusLineEnd := strings.IndexByte(raw, '\n')
+	if statusLineEnd < 0 {
+		return false
+	}
+	if statusOfRaw(raw[:statusLineEnd]) != b.status {
 		return false
 	}
 	body := raw
@@ -106,4 +116,17 @@ func isSoft404Response(raw string, b softBaseline) bool {
 		return false
 	}
 	return bodyFingerprint([]byte(body)) == b.bodyFP
+}
+
+// statusOfRaw 从响应状态行（如 "HTTP/1.1 403 Forbidden"）提取状态码
+func statusOfRaw(line string) int {
+	parts := strings.Fields(strings.TrimSpace(line))
+	if len(parts) < 2 {
+		return 0
+	}
+	n, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0
+	}
+	return n
 }

@@ -172,38 +172,50 @@ func (e *Engine) runNucleiBatchJobs(jobs []autoScanJob) {
 
 	matched := 0
 	suppressed := 0
+	droppedNoEvidence := 0
+	floodDropped := 0
 	baselines := map[string]softBaseline{}
+	savedPerURL := map[string]int{}
+	floodWarned := map[string]bool{}
 	perTask := map[int64]int{}
+	suppressedPerTask := map[int64]int{}
 	for _, f := range findings {
 		j, ok := urlJobs[normalizeWebKey(f.URL)]
 		if !ok {
 			j = jobs[0] // 兜底：nuclei 返回的 base URL 与传入不一致时归入首个任务
+		}
+		// 单站点检出洪水保护：单批次同站点检出超过上限属异常（曾出现单站 7000+ 条全假证据），
+		// 丢弃后续并告警，防止误报洪水淹没漏洞库
+		if savedPerURL[j.url] >= maxNucleiFindingsPerURL {
+			if !floodWarned[j.url] {
+				floodWarned[j.url] = true
+				log.Printf("[nuclei] 检出洪水保护：%s 单批次检出超过 %d 条，后续丢弃（站点响应疑似异常）", j.url, maxNucleiFindingsPerURL)
+				e.taskLog(j.taskID, "warn", fmt.Sprintf("nuclei 检出洪水保护：%s 单批次检出超过 %d 条已丢弃后续（站点响应疑似异常，建议人工核查）", j.url, maxNucleiFindingsPerURL))
+			}
+			floodDropped++
+			continue
 		}
 		task := e.taskFor(j)
 		w := &plugins.WebResult{URL: j.url, Port: atoiOrZero(f.Port), IP: f.Host}
 		if aw := webOf(j); aw != nil {
 			w.IP, w.Domain, w.Port, w.URL = aw.IP, aw.Domain, aw.Port, aw.URL
 		}
-		// 报文兜底：部分场景官方事件不携带 request/response——优先对命中 URL 补抓真实报文，
-		// 补抓失败再退回重建报文，保证前端报文查看不为空
-		req, resp := f.Request, f.Response
-		if strings.TrimSpace(req) == "" || strings.TrimSpace(resp) == "" {
-			if lr, lp := fetchVulnPackets(orDefaultStr(orDefaultStr(f.MatchedAt, f.URL), j.url), maxInt(e.taskFor(j).TimeoutSec, 5)); lr != "" {
-				if strings.TrimSpace(req) == "" {
-					req = lr + "\n[注] 引擎事件未携带报文，此为对命中地址补抓的真实请求。"
-				}
-				if strings.TrimSpace(resp) == "" && lp != "" {
-					resp = lp
-				}
-			}
+		// 证据链核验：事件须携带报文或命中位置（可补抓）；两者皆缺的检出无法核查证据，
+		// 直接丢弃——此前会对站点根地址补抓冒充证据（全站 GET / 报文），导致批量误报
+		req, resp, verifiable := e.nucleiEvidence(f, maxInt(task.TimeoutSec, 5))
+		if !verifiable {
+			droppedNoEvidence++
+			log.Printf("[nuclei] 丢弃无证据检出：%s（事件未携带报文与命中位置，无法核查）", f.TemplateID)
+			continue
 		}
 		// soft-404 误报抑制：命中响应与该站点"任意路径基准响应"指纹一致（SPA/通配路由
-		// 站点对不存在的路径也返回同一 200 页面）说明响应无路径区分度，判定为误报
+		// 站点对不存在的路径也返回同一页面，含 WAF 全站 403 场景）说明响应无路径区分度
 		if _, ok := baselines[j.url]; !ok {
 			baselines[j.url] = baselineOf(j.url, maxInt(task.TimeoutSec, 5))
 		}
 		if isSoft404Response(resp, baselines[j.url]) {
 			suppressed++
+			suppressedPerTask[j.taskID]++
 			log.Printf("[nuclei] soft-404 误报抑制：%s %s（命中响应与站点基准响应一致）", f.TemplateID, orDefaultStr(f.MatchedAt, f.URL))
 			continue
 		}
@@ -227,13 +239,24 @@ func (e *Engine) runNucleiBatchJobs(jobs []autoScanJob) {
 		}, w)
 		log.Printf("[nuclei] 检出 %s %s %s", strings.ToUpper(orDefaultStr(f.Severity, "info")), orDefaultStr(f.Name, f.TemplateID), orDefaultStr(f.MatchedAt, f.URL))
 		matched++
+		savedPerURL[j.url]++
 		perTask[j.taskID]++
 	}
 	for tid, n := range perTask {
-		e.taskLog(tid, "info", fmt.Sprintf("nuclei 官方引擎：%s 检出 %d 个漏洞", e.taskURLSummary(tid, n), n))
+		msg := fmt.Sprintf("nuclei 官方引擎：%s 检出 %d 个漏洞", e.taskURLSummary(tid, n), n)
+		if s := suppressedPerTask[tid]; s > 0 {
+			msg += fmt.Sprintf("；抑制 soft-404 误报 %d 条（站点对任意路径返回同一响应，命中结果不具备路径区分度）", s)
+		}
+		e.taskLog(tid, "info", msg)
 	}
 	if suppressed > 0 {
 		e.taskLog(0, "info", fmt.Sprintf("nuclei 官方引擎：抑制 soft-404 误报 %d 条（站点对任意路径返回同一响应，命中结果不具备路径区分度）", suppressed))
+	}
+	if droppedNoEvidence > 0 {
+		e.taskLog(0, "warn", fmt.Sprintf("nuclei 官方引擎：丢弃无证据检出 %d 条（事件未携带报文与命中位置，无法核查）", droppedNoEvidence))
+	}
+	if floodDropped > 0 {
+		e.taskLog(0, "warn", fmt.Sprintf("nuclei 官方引擎：洪水保护丢弃 %d 条（单站点单批次检出超过 %d）", floodDropped, maxNucleiFindingsPerURL))
 	}
 	if matched == 0 {
 		e.taskLog(0, "info", fmt.Sprintf("nuclei 官方引擎：批次 %d 个资产未检出漏洞", len(urls)))
@@ -280,23 +303,31 @@ func (e *Engine) ScanAssetsWithNucleiRules(ruleIDs []string, timeoutSec int) int
 	}
 	matched := 0
 	suppressed := 0
+	droppedNoEvidence := 0
+	floodDropped := 0
 	baselines := map[string]softBaseline{}
+	savedPerURL := map[string]int{}
+	floodWarned := map[string]bool{}
 	for _, f := range findings {
 		w := webByKey[normalizeWebKey(f.URL)]
 		if w == nil {
 			continue
 		}
-		// 报文兜底：事件缺报文时对命中地址补抓真实请求/响应（失败再走重建）
-		req, resp := f.Request, f.Response
-		if strings.TrimSpace(req) == "" || strings.TrimSpace(resp) == "" {
-			if lr, lp := fetchVulnPackets(orDefaultStr(orDefaultStr(f.MatchedAt, f.URL), w.URL), timeoutSec); lr != "" {
-				if strings.TrimSpace(req) == "" {
-					req = lr + "\n[注] 引擎事件未携带报文，此为对命中地址补抓的真实请求。"
-				}
-				if strings.TrimSpace(resp) == "" && lp != "" {
-					resp = lp
-				}
+		// 单站点检出洪水保护（与任务批次同口径）
+		if savedPerURL[w.URL] >= maxNucleiFindingsPerURL {
+			if !floodWarned[w.URL] {
+				floodWarned[w.URL] = true
+				log.Printf("[nuclei] 检出洪水保护（新增规则扫描）：%s 检出超过 %d 条，后续丢弃", w.URL, maxNucleiFindingsPerURL)
 			}
+			floodDropped++
+			continue
+		}
+		// 证据链核验（与任务批次同口径）：无报文且无命中位置的检出直接丢弃
+		req, resp, verifiable := e.nucleiEvidence(f, timeoutSec)
+		if !verifiable {
+			droppedNoEvidence++
+			log.Printf("[nuclei] 丢弃无证据检出（新增规则扫描）：%s（事件未携带报文与命中位置）", f.TemplateID)
+			continue
 		}
 		// soft-404 误报抑制（同实时扫描口径）
 		if _, ok := baselines[w.URL]; !ok {
@@ -326,9 +357,47 @@ func (e *Engine) ScanAssetsWithNucleiRules(ruleIDs []string, timeoutSec int) int
 			Scanner:     "nuclei-engine",
 		}, &plugins.WebResult{URL: w.URL, IP: w.IP, Domain: w.Domain, Port: w.Port})
 		matched++
+		savedPerURL[w.URL]++
 	}
-	log.Printf("[nuclei] 新增规则扫描：%d 资产 × %d 规则，检出 %d，抑制 soft-404 误报 %d", len(urls), len(ruleIDs), matched, suppressed)
+	log.Printf("[nuclei] 新增规则扫描：%d 资产 × %d 规则，检出 %d，抑制 soft-404 误报 %d，丢弃无证据 %d，洪水保护丢弃 %d",
+		len(urls), len(ruleIDs), matched, suppressed, droppedNoEvidence, floodDropped)
 	return matched
+}
+
+// maxNucleiFindingsPerURL 单站点单批次检出上限：超过视为站点响应异常（如 WAF 拦截页被
+// 批量匹配、引擎事件异常），丢弃后续防止误报洪水（曾出现单站 7000+ 条全假证据）
+const maxNucleiFindingsPerURL = 500
+
+// nucleiEvidence 核验一条官方引擎检出的证据链并解析报文。
+// 返回 (req, resp, verifiable)：
+//   - 事件携带完整报文 → 原样返回
+//   - 事件缺报文但有命中位置（MatchedAt）→ 对命中地址补抓真实报文（请求附注说明）
+//   - 事件既无报文也无命中位置 → verifiable=false（无法核查证据，调用方应丢弃；
+//     此前会对站点根地址补抓冒充证据，导致 GET / 假报文批量入库）
+//   - 非 HTTP 协议模板（dns/network 等，Type 非 http）无请求报文语义 → 放行（重建最小报文）
+func (e *Engine) nucleiEvidence(f vulnrule.NucleiFinding, timeoutSec int) (req, resp string, verifiable bool) {
+	req, resp = f.Request, f.Response
+	hasReq := strings.TrimSpace(req) != ""
+	hasResp := strings.TrimSpace(resp) != ""
+	if hasReq && hasResp {
+		return req, resp, true
+	}
+	matchedAt := strings.TrimSpace(f.MatchedAt)
+	if matchedAt == "" {
+		if f.Type == "" || f.Type == "http" {
+			return "", "", false
+		}
+		return req, resp, true // 非 HTTP 协议：无报文语义
+	}
+	if lr, lp := fetchVulnPackets(matchedAt, timeoutSec); lr != "" {
+		if !hasReq {
+			req = lr + "\n[注] 引擎事件未携带报文，此为对命中地址补抓的真实请求。"
+		}
+		if !hasResp && lp != "" {
+			resp = lp
+		}
+	}
+	return req, resp, true
 }
 
 // taskLog 任务日志：真实任务写任务日志，合成任务（ID=0）写服务端日志

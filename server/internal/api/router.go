@@ -90,6 +90,10 @@ func NewRouter(st *store.Store, cfg *config.Config, a *auth.Auth, e *engine.Engi
 	authed.GET("/subdomains/ct", api.ctCollect)
 	authed.GET("/fp-assets", api.getFPAssets)
 	authed.PUT("/fp-assets", a.Middleware("admin", "auditor"), api.setFPAssets)
+	authed.GET("/fp-servers", api.getFPServers)
+	authed.PUT("/fp-servers", a.Middleware("admin", "auditor"), api.setFPServers)
+	authed.GET("/fp-techs", api.getFPTechs)
+	authed.PUT("/fp-techs", a.Middleware("admin", "auditor"), api.setFPTechs)
 	authed.GET("/assets/ip/:ip", api.ipDetail)
 	authed.DELETE("/assets/:type/:id", a.Middleware("admin"), api.deleteAsset)
 	authed.DELETE("/assets/:type", a.Middleware("admin"), api.clearAssets)
@@ -841,6 +845,42 @@ func (api *API) ipDetail(c *gin.Context) {
 
 // ---------- 任务 ----------
 
+// normalizeWeaknessTypes 归一弱点检测子项：去空白/去重/按固定顺序重排；
+// 空=全部（返回空串）；含非法子项返回 "__invalid__" 由调用方报 400
+func normalizeWeaknessTypes(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	valid := map[string]bool{"darklink": true, "brokenlink": true, "sensword": true, "wih": true}
+	seen := map[string]bool{}
+	picked := []string{}
+	for _, part := range strings.Split(s, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if !valid[p] {
+			return "__invalid__"
+		}
+		if !seen[p] {
+			seen[p] = true
+			picked = append(picked, p)
+		}
+	}
+	if len(picked) == 0 || len(picked) == 4 {
+		return "" // 全选与空等价（全部执行）
+	}
+	// 固定顺序重排，便于比对与展示
+	order := []string{"darklink", "brokenlink", "sensword", "wih"}
+	out := make([]string, 0, len(picked))
+	for _, k := range order {
+		if seen[k] {
+			out = append(out, k)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
 func (api *API) createTask(c *gin.Context) {
 	var t model.ScanTask
 	if err := c.ShouldBindJSON(&t); err != nil || t.ProjectID <= 0 || strings.TrimSpace(t.Targets) == "" {
@@ -865,6 +905,12 @@ func (api *API) createTask(c *gin.Context) {
 		}
 	} else if t.Mode == "" {
 		t.Mode = "standard"
+	}
+	// 弱点检测子项：仅认 darklink/brokenlink/sensword/wih，去重归一；空=全部（兼容旧任务）
+	t.WeaknessTypes = normalizeWeaknessTypes(t.WeaknessTypes)
+	if t.WeaknessTypes == "__invalid__" {
+		c.JSON(400, gin.H{"error": "weakness_types 含非法子项"})
+		return
 	}
 	if !map[string]bool{"quick": true, "standard": true, "deep": true, "custom": true}[t.Mode] {
 		c.JSON(400, gin.H{"error": "mode 必须为 quick/standard/deep"})
@@ -1131,6 +1177,7 @@ func (api *API) updateTask(c *gin.Context) {
 		Priority       int    `json:"priority"`
 		ScanInterval   string `json:"scan_interval"`
 		Phases         string `json:"phases"`
+		WeaknessTypes  string `json:"weakness_types"`
 		SubdomainBrute *bool  `json:"subdomain_brute"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Targets) == "" {
@@ -1165,6 +1212,12 @@ func (api *API) updateTask(c *gin.Context) {
 	if req.Priority <= 0 {
 		req.Priority = t.Priority
 	}
+	// 弱点检测子项：仅认 darklink/brokenlink/sensword/wih，去重归一；空=全部
+	req.WeaknessTypes = normalizeWeaknessTypes(req.WeaknessTypes)
+	if req.WeaknessTypes == "__invalid__" {
+		c.JSON(400, gin.H{"error": "weakness_types 含非法子项"})
+		return
+	}
 	if req.SubdomainBrute != nil {
 		api.store.UpdateTask(id, map[string]any{"subdomain_brute": *req.SubdomainBrute})
 	}
@@ -1173,7 +1226,7 @@ func (api *API) updateTask(c *gin.Context) {
 		"mode": req.Mode, "ports": strings.TrimSpace(req.Ports),
 		"concurrency": req.Concurrency, "timeout_sec": req.TimeoutSec,
 		"priority": req.Priority, "scan_interval": req.ScanInterval,
-		"phases": req.Phases,
+		"phases": req.Phases, "weakness_types": req.WeaknessTypes,
 	}); err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -1647,7 +1700,7 @@ func (api *API) mappingQuery(c *gin.Context) {
 	}
 	// 存活探测后再入库
 	alive, dead := mapper.VerifyAlive(recs, 4, 32)
-	nip, nd, np, nw := mapper.Import(api.store, req.ProjectID, 0, alive, nil, api.store.GetFPAssets(req.ProjectID)) // 手动测绘查询不做一致性过滤（无任务域名基准），但尊重误报资产配置
+	nip, nd, np, nw := mapper.Import(api.store, req.ProjectID, 0, alive, nil, api.store.GetFPAssets(req.ProjectID), api.store.GetFPServers(req.ProjectID), api.store.GetFPTechs(req.ProjectID)) // 手动测绘查询不做一致性过滤（无任务域名基准），但尊重误报资产配置与服务器/技术栈过滤
 	api.store.SystemLog(model.SystemLog{
 		Username: c.GetString("username"), Action: "mapping_query",
 		Object: req.Target, ClientIP: c.ClientIP(), Result: fmt.Sprint(len(recs), " records"),
@@ -1892,6 +1945,74 @@ func (api *API) setFPAssets(c *gin.Context) {
 		Object: fmt.Sprintf("project=%d n=%d", pid, len(req.Items)), ClientIP: c.ClientIP(),
 		Result: fmt.Sprintf("cleaned ips=%d domains=%d webs=%d urls=%d", dIP, dDomain, dWeb, dURL)})
 	c.JSON(200, gin.H{"items": req.Items, "cleaned": gin.H{"ips": dIP, "domains": dDomain, "webs": dWeb, "urls": dURL}})
+}
+
+// ---------- 服务器类型过滤（项目级）：Web Server 头命中则不入库 ----------
+
+func (api *API) getFPServers(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	c.JSON(200, gin.H{"items": api.store.GetFPServers(pid)})
+}
+
+func (api *API) setFPServers(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Items []string `json:"items"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": "参数错误"})
+		return
+	}
+	if err := api.store.SetFPServers(pid, req.Items); err != nil {
+		c.JSON(500, gin.H{"error": "保存失败: " + err.Error()})
+		return
+	}
+	// 同步清理已入库的命中 Web（含其 URL 与指纹）
+	dWeb, _ := api.store.CleanupFPServers(pid, req.Items)
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "set_fp_servers",
+		Object: fmt.Sprintf("project=%d n=%d", pid, len(req.Items)), ClientIP: c.ClientIP(),
+		Result: fmt.Sprintf("cleaned webs=%d", dWeb)})
+	c.JSON(200, gin.H{"items": req.Items, "cleaned": gin.H{"webs": dWeb}})
+}
+
+// ---------- 技术栈过滤（项目级）：Web 技术指纹命中则不入库 ----------
+
+func (api *API) getFPTechs(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	c.JSON(200, gin.H{"items": api.store.GetFPTechs(pid)})
+}
+
+func (api *API) setFPTechs(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Items []string `json:"items"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": "参数错误"})
+		return
+	}
+	if err := api.store.SetFPTechs(pid, req.Items); err != nil {
+		c.JSON(500, gin.H{"error": "保存失败: " + err.Error()})
+		return
+	}
+	// 同步清理已入库的命中 Web（含其 URL 与指纹）
+	dWeb, _ := api.store.CleanupFPTechs(pid, req.Items)
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "set_fp_techs",
+		Object: fmt.Sprintf("project=%d n=%d", pid, len(req.Items)), ClientIP: c.ClientIP(),
+		Result: fmt.Sprintf("cleaned webs=%d", dWeb)})
+	c.JSON(200, gin.H{"items": req.Items, "cleaned": gin.H{"webs": dWeb}})
 }
 
 // ---------- 域名一致性校验 ----------

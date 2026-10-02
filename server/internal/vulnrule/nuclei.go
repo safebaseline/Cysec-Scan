@@ -37,6 +37,7 @@ type NucleiFinding struct {
 	URL         string // 目标基础 URL
 	MatchedAt   string // 命中位置
 	MatcherName string
+	Type        string // 协议类型（http/dns/network/...；非 HTTP 协议无报文语义）
 	Request     string
 	Response    string
 }
@@ -93,6 +94,7 @@ func RunNucleiBatch(ctx context.Context, targets, templateIDs []string, timeoutS
 				URL:         event.URL,
 				MatchedAt:   event.Matched,
 				MatcherName: event.MatcherName,
+				Type:        event.Type,
 				Request:     event.Request,
 				Response:    event.Response,
 			}

@@ -108,12 +108,20 @@ func TestCrawlSiteWalksAllPages(t *testing.T) {
 	if !strings.Contains(byURL[root+"/about"].Text, "赌博") {
 		t.Fatalf("per-page text missing: %+v", byURL[root+"/about"])
 	}
+	// 原始响应体保留（敏感信息检测输入：内联脚本/注释在摘除后的正文中不可见）
+	if !strings.Contains(byURL[root].Body, "<a href=\"/about\">") || !strings.Contains(byURL[root].Body, "style.css") {
+		t.Fatalf("page body should keep raw html: %q", byURL[root].Body)
+	}
 	// 页数上限
 	if capped := CrawlSite(srv.URL, nil, nil, 2, nil); len(capped) != 2 {
 		t.Fatalf("maxPages=2 want 2 pages, got %d: %+v", len(capped), pageURLs(capped))
 	}
+	// maxPages=0：无上限，全站可达页面全部覆盖
+	if all := CrawlSite(srv.URL, nil, nil, 0, nil); len(all) != 5 {
+		t.Fatalf("maxPages=0 (unlimited) want 5 pages, got %d: %+v", len(all), pageURLs(all))
+	}
 	// 任务取消：立即停止
-	if stopped := CrawlSite(srv.URL, nil, nil, 50, func() bool { return true }); len(stopped) != 0 {
+	if stopped := CrawlSite(srv.URL, nil, nil, 0, func() bool { return true }); len(stopped) != 0 {
 		t.Fatalf("stopped crawl should return 0 pages, got %+v", pageURLs(stopped))
 	}
 }

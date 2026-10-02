@@ -35,8 +35,8 @@ type ExcludeRule struct {
 
 // Settings WIH 检测设置（整体存 settings 表 wih_settings 键）
 type Settings struct {
-	EnabledInScan bool          `json:"enabled_in_scan"` // 风险检测阶段对站点执行
-	MaxJSPerSite  int           `json:"max_js_per_site"` // 每站点最多抓取的 JS 数
+	EnabledInScan bool          `json:"enabled_in_scan"` // 随弱点检测阶段执行：覆盖每个爬取页面与全站发现的每个 JS 文件
+	MaxJSPerSite  int           `json:"max_js_per_site"` // 每站点最多检测的 JS 文件数（0=无上限，默认 0）
 	Rules         []Rule        `json:"rules"`
 	Excludes      []ExcludeRule `json:"excludes"`
 }
@@ -52,7 +52,6 @@ type Hit struct {
 const (
 	maxMatchesPerRule = 3       // 单规则单文件最多记录的命中数
 	maxMatchLen       = 200     // 命中内容截断长度
-	defaultMaxJS      = 20      // 默认每站点 JS 抓取上限
 	maxBodyScan       = 2 << 20 // 参与匹配的内容上限（2MB）
 )
 
@@ -63,7 +62,7 @@ func DefaultSettings() Settings {
 	}
 	return Settings{
 		EnabledInScan: true,
-		MaxJSPerSite:  defaultMaxJS,
+		MaxJSPerSite:  0, // 无上限：全站发现的每个 JS 文件都检测
 		Rules: []Rule{
 			r("email", "邮箱地址", "info", `\b[A-Za-z0-9._\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,61}\b`, false),
 			r("id_card", "身份证号", "medium", `\b([1-9]\d{5}(19|20)\d{2}((0[1-9])|(1[0-2]))(([0-2][1-9])|10|20|30|31)\d{3}[0-9Xx])\b`, true),
@@ -101,8 +100,8 @@ func DefaultSettings() Settings {
 
 // Normalize 规范化设置：修正参数范围、剔除无效规则
 func (s *Settings) Normalize() {
-	if s.MaxJSPerSite <= 0 || s.MaxJSPerSite > 100 {
-		s.MaxJSPerSite = defaultMaxJS
+	if s.MaxJSPerSite < 0 {
+		s.MaxJSPerSite = 0 // 负值归一为 0（无上限）
 	}
 	seen := map[string]bool{}
 	rules := make([]Rule, 0, len(s.Rules))
@@ -223,11 +222,9 @@ func fieldMatch(cond, s string) bool {
 	return strings.Contains(s, cond)
 }
 
-// ExtractJSLinks 从 HTML 中提取外部脚本地址（script src），相对路径基于 baseURL 解析
+// ExtractJSLinks 从 HTML 中提取外部脚本地址（script src），相对路径基于 baseURL 解析。
+// limit<=0 表示无上限（全站每个 JS 都返回）；正数按站点级上限截断。
 func ExtractJSLinks(baseURL, body string, limit int) []string {
-	if limit <= 0 {
-		limit = defaultMaxJS
-	}
 	base, err := url.Parse(baseURL)
 	if err != nil {
 		return nil
@@ -247,12 +244,19 @@ func ExtractJSLinks(baseURL, body string, limit int) []string {
 		if !seen[clean] {
 			seen[clean] = true
 			out = append(out, clean)
-			if len(out) >= limit {
+			if limit > 0 && len(out) >= limit {
 				break
 			}
 		}
 	}
 	return out
+}
+
+// LooksLikeText 仅对文本类内容（js/html/纯文本）执行匹配，避免二进制误报与资源浪费
+func LooksLikeText(contentType string) bool {
+	ct := strings.ToLower(contentType)
+	return ct == "" || strings.Contains(ct, "javascript") || strings.Contains(ct, "ecmascript") ||
+		strings.Contains(ct, "text/") || strings.Contains(ct, "json") || strings.Contains(ct, "xml")
 }
 
 var scriptSrcRe = regexp.MustCompile(`(?is)<script[^>]+src\s*=\s*["']([^"']+)["']`)

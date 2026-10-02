@@ -366,6 +366,7 @@ CREATE INDEX IF NOT EXISTS idx_scanlogs_task ON scan_logs(task_id);
 func (s *Store) migrateTaskPhases() {
 	s.db.Exec(`ALTER TABLE scan_tasks ADD COLUMN phases TEXT DEFAULT ''`)
 	s.db.Exec(`ALTER TABLE scan_tasks ADD COLUMN subdomain_brute INTEGER DEFAULT 0`)
+	s.db.Exec(`ALTER TABLE scan_tasks ADD COLUMN weakness_types TEXT DEFAULT ''`)
 	s.db.Exec(`ALTER TABLE weaknesses ADD COLUMN mark TEXT DEFAULT ''`)
 	s.db.Exec(`ALTER TABLE weaknesses ADD COLUMN context TEXT DEFAULT ''`)
 	// AI 研判结果留存（详情页展示）：标记/置信度/推理依据
@@ -826,9 +827,9 @@ func (s *Store) SetVulnAI(id int64, mark, confidence, reasoning string) error {
 // ---------- 任务 ----------
 
 func (s *Store) CreateTask(t *model.ScanTask) (int64, error) {
-	res, err := s.db.Exec(`INSERT INTO scan_tasks(project_id,name,mode,targets,target_type,ports,status,concurrency,timeout_sec,priority,cron_expr,created_by,scan_interval,phases,subdomain_brute,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		t.ProjectID, t.Name, t.Mode, t.Targets, t.TargetType, t.Ports, "pending", t.Concurrency, t.TimeoutSec, t.Priority, t.CronExpr, t.CreatedBy, t.ScanInterval, t.Phases, boolInt(t.SubdomainBrute), NowLocal())
+	res, err := s.db.Exec(`INSERT INTO scan_tasks(project_id,name,mode,targets,target_type,ports,status,concurrency,timeout_sec,priority,cron_expr,created_by,scan_interval,phases,weakness_types,subdomain_brute,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		t.ProjectID, t.Name, t.Mode, t.Targets, t.TargetType, t.Ports, "pending", t.Concurrency, t.TimeoutSec, t.Priority, t.CronExpr, t.CreatedBy, t.ScanInterval, t.Phases, t.WeaknessTypes, boolInt(t.SubdomainBrute), NowLocal())
 	if err != nil {
 		return 0, err
 	}
@@ -840,7 +841,7 @@ var scanTaskColumns = map[string]bool{
 	"status": true, "progress": true, "error": true, "started_at": true, "ended_at": true,
 	"name": true, "targets": true, "mode": true, "ports": true,
 	"concurrency": true, "timeout_sec": true, "priority": true, "scan_interval": true,
-	"phases": true, "subdomain_brute": true,
+	"phases": true, "subdomain_brute": true, "weakness_types": true,
 }
 
 func (s *Store) UpdateTask(id int64, fields map[string]any) error {
@@ -865,8 +866,8 @@ func (s *Store) GetTask(id int64) (*model.ScanTask, error) {
 	t := &model.ScanTask{}
 	var started, ended sql.NullString
 	var sb int
-	err := s.db.QueryRow(`SELECT id,project_id,name,mode,targets,target_type,ports,status,progress,concurrency,timeout_sec,priority,coalesce(cron_expr,''),created_by,coalesce(error,''),created_at,started_at,ended_at,coalesce(scan_interval,''),coalesce(phases,''),coalesce(subdomain_brute,0) FROM scan_tasks WHERE id=?`, id).
-		Scan(&t.ID, &t.ProjectID, &t.Name, &t.Mode, &t.Targets, &t.TargetType, &t.Ports, &t.Status, &t.Progress, &t.Concurrency, &t.TimeoutSec, &t.Priority, &t.CronExpr, &t.CreatedBy, &t.Error, &t.CreatedAt, &started, &ended, &t.ScanInterval, &t.Phases, &sb)
+	err := s.db.QueryRow(`SELECT id,project_id,name,mode,targets,target_type,ports,status,progress,concurrency,timeout_sec,priority,coalesce(cron_expr,''),created_by,coalesce(error,''),created_at,started_at,ended_at,coalesce(scan_interval,''),coalesce(phases,''),coalesce(weakness_types,''),coalesce(subdomain_brute,0) FROM scan_tasks WHERE id=?`, id).
+		Scan(&t.ID, &t.ProjectID, &t.Name, &t.Mode, &t.Targets, &t.TargetType, &t.Ports, &t.Status, &t.Progress, &t.Concurrency, &t.TimeoutSec, &t.Priority, &t.CronExpr, &t.CreatedBy, &t.Error, &t.CreatedAt, &started, &ended, &t.ScanInterval, &t.Phases, &t.WeaknessTypes, &sb)
 	t.SubdomainBrute = sb == 1
 	if err != nil {
 		return nil, err

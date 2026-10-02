@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"sort"
 	"strings"
@@ -17,10 +16,11 @@ import (
 	"cysec/internal/plugins"
 	"cysec/internal/ua"
 	"cysec/internal/weakness"
+	"cysec/internal/wih"
 )
 
 // 弱点管理：网站链接爬取（暗链/坏链/敏感字）在 detectWeb 内联执行；
-// WIH JS 敏感信息检测结果归并到弱点表（不再进漏洞库）。
+// 敏感信息检测（WIH）随爬取执行：覆盖每个爬取页面与全站发现的每个 JS 文件，结果归并到弱点表。
 
 const weaknessSettingsKey = "weakness_settings"
 
@@ -32,12 +32,7 @@ func (e *Engine) weaknessSettings() weakness.Settings {
 	if saved, _ := e.store.GetSetting(weaknessSettingsKey); saved != "" {
 		_ = json.Unmarshal([]byte(saved), &st)
 	}
-	if st.MaxPages <= 0 {
-		st.MaxPages = 50
-	}
-	if st.MaxLinks <= 0 {
-		st.MaxLinks = 50
-	}
+	st.NormalizeLimits() // 限额归一（负值→0 无上限）
 	legacyDark := st.DarkKeywords
 	manual := st.SensitiveWords
 	st.SensitiveWords = weakness.MergeSensWords(manual, e.cachedSensWords())
@@ -61,14 +56,20 @@ type pageFinding struct {
 	pageURL, pageTitle string
 }
 
-// runWeaknessScan 对单个 Web 资产执行全站链接爬取与暗链/坏链/敏感字检测并入库。
+// runWeaknessScan 对单个 Web 资产执行全站链接爬取与暗链/坏链/敏感字检测并入库；
+// 敏感信息检测（WIH）随爬取执行：覆盖每个爬取页面与全站发现的每个 JS 文件。
 // 爬虫引擎：colly（gocolly/colly v2）从站点入口沿同站内链 BFS 逐页抓取
-// （上限 st.MaxPages 页，任务取消即停）；每页独立判定，弱点携带所属页面与标题；
+// （上限 st.MaxPages 页，0=无上限，任务取消即停）；每页独立判定，弱点携带所属页面与标题；
 // 坏链对全站去重后的链接集合探测一次（引用位置取首次出现页面）。
-func (e *Engine) runWeaknessScan(task *model.ScanTask, w *plugins.WebResult, body string, timeoutSec int) {
+func (e *Engine) runWeaknessScan(task *model.ScanTask, w *plugins.WebResult, timeoutSec int) {
 	st := e.weaknessSettings()
 	if !st.Enabled {
 		return
+	}
+	// 任务级弱点检测子项（空=全部）：暗链/坏链/敏感字/敏感信息
+	wk := weaknessTypesOf(task.WeaknessTypes)
+	if task.WeaknessTypes != "" {
+		e.store.LogTask(task.ID, "info", "弱点检测子项："+weaknessTypesLabel(wk))
 	}
 	uaHdr := map[string]string{"User-Agent": ua.Get()}
 	stopCh := runCancel(e, task.ID)
@@ -103,6 +104,9 @@ func (e *Engine) runWeaknessScan(task *model.ScanTask, w *plugins.WebResult, bod
 	for _, p := range pages {
 		linkCount += len(p.Links)
 		for _, f := range weakness.Classify(p.URL, p.Links, p.Text, st) {
+			if !wk[f.Type] {
+				continue // 任务未勾选该弱点子项
+			}
 			pfs = append(pfs, pageFinding{f: f, pageURL: p.URL, pageTitle: p.Title})
 		}
 		for _, l := range p.Links {
@@ -117,8 +121,55 @@ func (e *Engine) runWeaknessScan(task *model.ScanTask, w *plugins.WebResult, bod
 			order = append(order, l.URL)
 		}
 	}
+	// 敏感信息检测（WIH）：覆盖每个爬取页面 + 全站发现的每个 JS 文件（JS 上限 0=无上限）
+	doer := newDoer(maxInt(timeoutSec, 10), w.URL)
+	if ws := wih.Current(); ws.EnabledInScan && wk["wih"] {
+		type jsRef struct{ url, title string }
+		titleOf := make(map[string]string, len(pages))
+		for _, p := range pages {
+			titleOf[p.URL] = p.Title
+		}
+		jsSeen := map[string]jsRef{} // JS URL -> 引用页（去重，引用位置取首次出现页面）
+		wihHits := 0
+		for _, p := range pages {
+			fs := wihFindingsForSource(ws, p.URL, p.Body)
+			wihHits += len(fs)
+			for _, f := range fs {
+				pfs = append(pfs, pageFinding{f: f, pageURL: p.URL, pageTitle: p.Title})
+			}
+			for _, js := range wih.ExtractJSLinks(p.URL, p.Body, 0) {
+				if _, ok := jsSeen[js]; ok {
+					continue
+				}
+				if ws.MaxJSPerSite > 0 && len(jsSeen) >= ws.MaxJSPerSite {
+					break
+				}
+				jsSeen[js] = jsRef{url: p.URL, title: p.Title}
+			}
+		}
+		wihJS := 0
+		for js, ref := range jsSeen {
+			if stopped() {
+				break
+			}
+			resp, err := doer.Do(js)
+			if err != nil || resp == nil || resp.Body == "" {
+				continue
+			}
+			if !wih.LooksLikeText(resp.ContentType) && !wih.LooksLikeText(resp.Headers["Content-Type"]) {
+				continue // 二进制资源不参与匹配
+			}
+			wihJS++
+			fs := wihFindingsForSource(ws, js, resp.Body)
+			wihHits += len(fs)
+			for _, f := range fs {
+				pfs = append(pfs, pageFinding{f: f, pageURL: ref.url, pageTitle: ref.title})
+			}
+		}
+		e.store.LogTask(task.ID, "info", fmt.Sprintf("敏感信息检测 %s：页面 %d 个、JS 文件 %d 个，检出 %d 项", w.URL, len(pages), wihJS, wihHits))
+	}
 	// 暗链目标内容核验：隐藏外链（词库未命中）请求目标页，标题/正文命中暗链词库才报
-	if !st.DarkVerifyDisabled {
+	if wk["darklink"] && !st.DarkVerifyDisabled {
 		pfs = e.verifyDarkFindings(task, pfs, st, timeoutSec, stopped)
 	}
 	// 坏链检测（去重后受限并发 + 上限，走全局代理与 UA，带来源页 Referer）
@@ -126,7 +177,6 @@ func (e *Engine) runWeaknessScan(task *model.ScanTask, w *plugins.WebResult, bod
 	for i, u := range order {
 		dedupe[i] = seen[u].l
 	}
-	doer := newDoer(maxInt(timeoutSec, 10), w.URL)
 	brokenFetch := func(u string) (int, int) {
 		var (
 			resp *plugins.HTTPResponse
@@ -149,10 +199,14 @@ func (e *Engine) runWeaknessScan(task *model.ScanTask, w *plugins.WebResult, bod
 			return 0, weakness.FetchFail
 		}
 	}
-	brokenFindings, bs := weakness.CheckBroken(dedupe, st, brokenFetch)
-	for _, f := range brokenFindings {
-		s := seen[f.URL]
-		pfs = append(pfs, pageFinding{f: f, pageURL: s.pageURL, pageTitle: s.pageTitle})
+	var brokenFindings []weakness.Finding
+	var bs weakness.BrokenStats
+	if wk["brokenlink"] {
+		brokenFindings, bs = weakness.CheckBroken(dedupe, st, brokenFetch)
+		for _, f := range brokenFindings {
+			s := seen[f.URL]
+			pfs = append(pfs, pageFinding{f: f, pageURL: s.pageURL, pageTitle: s.pageTitle})
+		}
 	}
 	// 批量入库（单事务）：全站扫描一次产生数十条弱点，逐条单事务是写放大源
 	batch := make([]model.Weakness, len(pfs))
@@ -185,8 +239,12 @@ func (e *Engine) runWeaknessScan(task *model.ScanTask, w *plugins.WebResult, bod
 		}
 	}
 	if len(pages) > 0 {
-		e.store.LogTask(task.ID, "info", fmt.Sprintf("弱点检测 %s：爬取页面 %d/%d，链接 %d 条（去重 %d，已验证跳过 %d），检出 %d 项（暗链/坏链/敏感字）",
-			w.URL, len(pages), st.MaxPages, linkCount, len(dedupe), crawledSkipped, len(pfs)))
+		limitDesc := "无上限"
+		if st.MaxPages > 0 {
+			limitDesc = fmt.Sprintf("%d", st.MaxPages)
+		}
+		e.store.LogTask(task.ID, "info", fmt.Sprintf("弱点检测 %s：爬取页面 %d/%s，链接 %d 条（去重 %d，已验证跳过 %d），检出 %d 项（暗链/坏链/敏感字/敏感信息）",
+			w.URL, len(pages), limitDesc, linkCount, len(dedupe), crawledSkipped, len(pfs)))
 		if linkCount == 0 {
 			for _, pg := range pages {
 				if pg.SPAHint {
@@ -211,7 +269,7 @@ func isDomainNotFound(err error) bool {
 }
 
 // verifyDarkFindings 暗链目标页内容核验：对全部暗链候选并发请求目标页（受限并发，
-// 走全局代理与 UA，限额 st.MaxLinks），对响应做二次暗链词库匹配：
+// 走全局代理与 UA，限额 st.MaxLinks 条，0=无上限），对响应做二次暗链词库匹配：
 //   - 隐藏且词库未命中（NeedsVerify）：目标页标题/正文命中关键词才保留，详情附目标页
 //     标题、命中词、状态码与命中片段；未命中或不可达则丢弃（消除"隐藏联系方式"类误报）
 //   - 锚文本/URL 已命中（无需核验）：不受核验结果影响（死站赌链不能漏），可达时回填
@@ -238,16 +296,13 @@ func (e *Engine) verifyDarkFindings(task *model.ScanTask, pfs []pageFinding, st 
 		urlList = append(urlList, u)
 	}
 	sort.Strings(urlList)
-	verifyLimit := st.MaxLinks
-	if verifyLimit < 1 {
-		verifyLimit = 10
-	}
+	verifyLimit := st.MaxLinks // 0=无上限（与检查链接限额同口径）
 	for _, u := range urlList {
 		if stopped() {
 			break
 		}
 		mu.Lock()
-		if checked >= verifyLimit {
+		if verifyLimit > 0 && checked >= verifyLimit {
 			mu.Unlock()
 			break
 		}
@@ -318,24 +373,55 @@ func (e *Engine) verifyDarkFindings(task *model.ScanTask, pfs []pageFinding, st 
 	return out
 }
 
-// saveWihWeakness WIH 检测结果写入弱点表（type=wih）
-func (e *Engine) saveWihWeakness(task *model.ScanTask, w *plugins.WebResult, vr plugins.VulnResult) {
-	isNew, id, err := e.store.UpsertWeaknessID(model.Weakness{
-		ProjectID: task.ProjectID, TaskID: task.ID, WebURL: w.URL,
-		PageURL: w.URL, PageTitle: w.Title,
-		Type: "wih", URL: w.URL, Anchor: vr.Name,
-		Detail: vr.Description, Severity: vr.Severity, Evidence: vr.Evidence,
-	})
-	if err != nil {
-		log.Printf("[弱点] WIH 结果入库失败: %v", err)
+// weaknessTypesOf 解析任务的弱点检测子项（逗号分隔 darklink/brokenlink/sensword/wih）。
+// 空/全选/非法值一律返回全开（兼容旧任务与合成任务——API 层已归一，此处兜底防误配全关）。
+func weaknessTypesOf(s string) map[string]bool {
+	all := map[string]bool{"darklink": true, "brokenlink": true, "sensword": true, "wih": true}
+	if strings.TrimSpace(s) == "" {
+		return all
 	}
-	if isNew {
-		e.SubmitWeaknessAIAnalyze(id, ai.VulnContext{
-			VulnID: vr.VulnID, Name: vr.Name, Severity: vr.Severity, Description: vr.Description,
-			URL: w.URL, Evidence: vr.Evidence, Response: vr.Response,
+	picked := map[string]bool{}
+	for _, part := range strings.Split(s, ",") {
+		if p := strings.TrimSpace(part); all[p] {
+			picked[p] = true
+		}
+	}
+	if len(picked) == 0 {
+		return all
+	}
+	return picked
+}
+
+// weaknessTypesLabel 子项中文标签（任务日志展示）
+func weaknessTypesLabel(wk map[string]bool) string {
+	labels := map[string]string{"darklink": "暗链", "brokenlink": "坏链", "sensword": "敏感字", "wih": "敏感信息"}
+	out := []string{}
+	for _, k := range []string{"darklink", "brokenlink", "sensword", "wih"} {
+		if wk[k] {
+			out = append(out, labels[k])
+		}
+	}
+	return strings.Join(out, "、")
+}
+
+// wihFindingsForSource 对单一来源（爬取页面或 JS 响应体）执行敏感信息检测，返回弱点 Finding。
+// URL 记为「来源#规则名」：同源不同规则各自成行、重扫同键仅刷新（与敏感字 URL#命中词同构）。
+func wihFindingsForSource(st wih.Settings, source, body string) []weakness.Finding {
+	out := []weakness.Finding{}
+	for _, h := range wih.ScanBody(st.Rules, body) {
+		if st.Excluded(h, source) {
+			continue
+		}
+		out = append(out, weakness.Finding{
+			Type:     "wih",
+			URL:      source + "#" + h.Name,
+			Anchor:   "[WIH] " + h.Name,
+			Severity: h.Severity,
+			Detail:   fmt.Sprintf("在 %s 中发现敏感信息：%s（命中内容已截断保存）", source, h.Name),
+			Evidence: h.Match,
 		})
 	}
-	e.store.LogTask(task.ID, "info", "检出弱点 [WIH] "+vr.Name+" @ "+w.URL)
+	return out
 }
 
 // CurrentWeaknessSettings 暴露给 API 层读取（原始配置，不含订阅合并词表）
@@ -344,12 +430,7 @@ func (e *Engine) CurrentWeaknessSettings() weakness.Settings { return e.rawWeakn
 // SetWeaknessSettings 保存并即时生效（API 层调用）。
 // 暗链关键词已并入统一词库（界面不再单独编辑）：入参为空时保留历史自定义暗链词不丢失。
 func (e *Engine) SetWeaknessSettings(st weakness.Settings) error {
-	if st.MaxPages <= 0 {
-		st.MaxPages = 50
-	}
-	if st.MaxLinks <= 0 {
-		st.MaxLinks = 50
-	}
+	st.NormalizeLimits() // 限额归一（负值→0 无上限）
 	if len(st.DarkKeywords) == 0 {
 		if old := e.rawWeaknessSettings(); len(old.DarkKeywords) > 0 {
 			st.DarkKeywords = old.DarkKeywords

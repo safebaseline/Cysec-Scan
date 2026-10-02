@@ -148,8 +148,11 @@ type ScanTask struct {
 	CronExpr       string     `json:"cron_expr"`            // 非空表示周期任务
 	ScanInterval   string     `json:"scan_interval"`        // 周期：8h / 24h / 1w，空=一次性
 	Phases         string     `json:"phases"`               // 执行阶段（逗号分隔 collect/vulnscan/weakness/alive；空=按 mode 兼容映射）
+	WeaknessTypes  string     `json:"weakness_types"`       // 弱点检测子项（逗号分隔 darklink/brokenlink/sensword/wih；空=全部，兼容旧任务）
 	ApexRoots      string     `json:"apex_roots,omitempty"` // 运行时：任务输入域名根（逗号分隔），域名一致性校验基准（不落库）
 	FPIgnores      []string   `json:"-"`                    // 运行时：项目误报资产配置（命中的采集资产不入库）
+	FPServers      []string   `json:"-"`                    // 运行时：项目服务器类型过滤（Web Server 头命中子串则不入库）
+	FPTechs        []string   `json:"-"`                    // 运行时：项目技术栈过滤（Web 技术指纹命中子串则不入库）
 	SubdomainBrute bool       `json:"subdomain_brute"`      // 资产收集阶段是否执行子域名爆破
 	CreatedBy      string     `json:"created_by"`
 	Error          string     `json:"error"`

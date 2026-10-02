@@ -219,6 +219,16 @@ func (e *Engine) Execute(taskID int64) {
 	if len(task.FPIgnores) > 0 {
 		e.store.LogTask(taskID, "info", fmt.Sprintf("误报资产配置生效：%d 条（命中的采集资产不入库）", len(task.FPIgnores)))
 	}
+	// 项目服务器类型过滤：Web Server 头命中则不入库
+	task.FPServers = e.store.GetFPServers(task.ProjectID)
+	if len(task.FPServers) > 0 {
+		e.store.LogTask(taskID, "info", fmt.Sprintf("服务器类型过滤生效：%v（Server 头命中的 Web 资产不入库）", task.FPServers))
+	}
+	// 项目技术栈过滤：Web 技术指纹命中则不入库
+	task.FPTechs = e.store.GetFPTechs(task.ProjectID)
+	if len(task.FPTechs) > 0 {
+		e.store.LogTask(taskID, "info", fmt.Sprintf("技术栈过滤生效：%v（指纹命中的 Web 资产不入库）", task.FPTechs))
+	}
 
 	// 域名一致性校验基准：任务输入的域名根（设置开关关闭或纯 IP 任务时为空=放行）
 	if domainConsistencyEnabled(e.store) {
@@ -384,21 +394,8 @@ func (e *Engine) Execute(taskID int64) {
 				}
 				timeout := maxInt(task.TimeoutSec, 5)
 				wr := &plugins.WebResult{URL: w.URL, IP: w.IP, Domain: w.Domain, Port: w.Port, Title: w.Title}
-				if h := json.Unmarshal([]byte(orDefaultStr(w.Headers, "{}")), &wr.Headers); h != nil {
-					wr.Headers = nil // 存量 Web 的响应头 JSON 解析失败时不阻断，仅 WIH 头检测降级
-				}
-				body := fetchBody(w.URL, timeout)
-				e.runWeaknessScan(task, wr, body, timeout)
-				// WIH 归并弱点管理：无端口阶段时不在 detectWeb 内联执行，这里补跑
-				riskCtx := plugins.RiskContext{Web: wr, Body: truncate(body, 100000), Headers: wr.Headers, Client: newDoer(timeout, w.URL)}
-				for _, rs := range plugins.AllRiskScanners() {
-					if rs.Name() != "wih" {
-						continue
-					}
-					for _, vr := range rs.Scan(riskCtx) {
-						e.saveWihWeakness(task, wr, vr)
-					}
-				}
+				// WIH 随 runWeaknessScan 的全站爬取执行（每个爬取页面 + 全站每个 JS），无需单独补跑
+				e.runWeaknessScan(task, wr, timeout)
 				scanned++
 			}
 			e.store.LogTask(taskID, "info", fmt.Sprintf("弱点检测阶段：对项目 Web 资产执行链接爬取与 WIH 检测 %d 个（跳过本轮已扫 %d 个）", scanned, skipped))
@@ -570,6 +567,10 @@ func (e *Engine) detectWeb(task *model.ScanTask, webURL, ip string, timeoutSec i
 	if store.FPAssetIgnored(task.FPIgnores, "web", w.URL) {
 		return
 	}
+	// 服务器类型过滤：Server 头命中配置类型（子串）则不入库
+	if store.FPServerIgnored(task.FPServers, w.Server) {
+		return
+	}
 	webID, isNew, err := e.store.UpsertWeb(model.AssetWeb{
 		ProjectID: task.ProjectID, URL: w.URL, IP: w.IP, Domain: w.Domain, Port: w.Port,
 		Protocol: w.Protocol, StatusCode: w.StatusCode, Title: w.Title, Server: w.Server,
@@ -577,6 +578,27 @@ func (e *Engine) detectWeb(task *model.ScanTask, webURL, ip string, timeoutSec i
 		Headers: string(headersJSON), Source: "task",
 	})
 	if err != nil {
+		return
+	}
+	// 技术指纹（提前到漏洞/弱点检测之前：技术栈过滤依赖指纹结果，命中即不入库）
+	fpBody := fetchBody(webURL, timeoutSec)
+	techs := []string{}
+	for _, fp := range plugins.AllFingerprinters() {
+		for _, r := range fp.Match(*w, fpBody) {
+			techs = append(techs, r.Name)
+			e.store.UpsertFingerprint(model.AssetFingerprint{
+				ProjectID: task.ProjectID, WebURL: w.URL, Category: r.Category, Name: r.Name, Detail: r.Detail,
+			})
+		}
+	}
+	if len(techs) > 0 {
+		e.store.Exec(`UPDATE asset_web SET tech=? WHERE id=?`, strings.Join(techs, ","), webID)
+	}
+	// 技术栈过滤：指纹命中配置类型（子串）则该 Web 不入库——级联删除刚写入的 Web/URL/指纹并终止后续检测
+	if store.FPTechIgnored(task.FPTechs, strings.Join(techs, ",")) {
+		if _, derr := e.store.DeleteWebCascade(task.ProjectID, webID); derr == nil {
+			e.store.LogTask(task.ID, "info", fmt.Sprintf("技术栈过滤：%s 命中过滤指纹 %q，不入库", w.URL, strings.Join(techs, ",")))
+		}
 		return
 	}
 	// 资产白名单：不对白名单内的资产执行任何漏洞扫描动作（发现/端口扫描不受影响）
@@ -597,20 +619,6 @@ func (e *Engine) detectWeb(task *model.ScanTask, webURL, ip string, timeoutSec i
 		// 项目无任何勾选漏洞扫描的任务且本任务未勾选：不触发漏洞扫描
 	}
 
-	// 技术指纹
-	body := fetchBody(webURL, timeoutSec)
-	techs := []string{}
-	for _, fp := range plugins.AllFingerprinters() {
-		for _, r := range fp.Match(*w, body) {
-			techs = append(techs, r.Name)
-			e.store.UpsertFingerprint(model.AssetFingerprint{
-				ProjectID: task.ProjectID, WebURL: w.URL, Category: r.Category, Name: r.Name, Detail: r.Detail,
-			})
-		}
-	}
-	if len(techs) > 0 {
-		e.store.Exec(`UPDATE asset_web SET tech=? WHERE id=?`, strings.Join(techs, ","), webID)
-	}
 	// Web 探测明细（新发现/更新均记录，含状态码、标题与指纹，镜像到控制台）
 	techStr := "-"
 	if len(techs) > 0 {
@@ -632,36 +640,24 @@ func (e *Engine) detectWeb(task *model.ScanTask, webURL, ip string, timeoutSec i
 		e.store.LogTask(task.ID, "info", fmt.Sprintf("资产 %s/%s 在白名单中，跳过漏洞扫描", w.IP, w.Domain))
 		return
 	}
-	// 风险检测（非破坏性）：WIH 属于弱点管理扫描，仅随弱点检测阶段执行；
-	// 其余风险检测（指纹/泄露等）仅随漏洞扫描执行（任务勾选或项目意图）
+	// 风险检测（非破坏性）：仅随漏洞扫描执行（任务勾选或项目意图）；
+	// WIH 敏感信息检测归属弱点管理，统一在 runWeaknessScan 内随全站爬取执行
+	// （覆盖每个爬取页面与全站发现的每个 JS 文件）
 	if task.Mode != "quick" {
-		weakOn := phaseOn(task, "weakness")
-		if weakOn || vulnOn {
+		if vulnOn {
 			riskCtx := plugins.RiskContext{
-				Web: w, IP: w.IP, Body: truncate(body, 100000), Headers: w.Headers,
+				Web: w, IP: w.IP, Body: truncate(fpBody, 100000), Headers: w.Headers,
 				Client: newDoer(timeoutSec, webURL),
 			}
 			for _, rs := range plugins.AllRiskScanners() {
-				if rs.Name() == "wih" {
-					if !weakOn {
-						continue // 未勾选弱点检测：WIH 不执行（此前仅丢弃结果，扫描本身仍会抓取 JS）
-					}
-					for _, vr := range rs.Scan(riskCtx) {
-						e.saveWihWeakness(task, w, vr) // WIH 检测结果归并到弱点管理
-					}
-					continue
-				}
-				if !vulnOn {
-					continue
-				}
 				for _, vr := range rs.Scan(riskCtx) {
 					e.saveVuln(task, vr, w)
 				}
 			}
 		}
-		// 弱点管理：链接爬取（暗链/坏链/敏感字）
+		// 弱点管理：链接爬取（暗链/坏链/敏感字）+ 敏感信息检测（页面/JS）
 		if phaseOn(task, "weakness") {
-			e.runWeaknessScan(task, w, body, timeoutSec)
+			e.runWeaknessScan(task, w, timeoutSec)
 			e.markAssetScanned(task.ID, "weak", w.URL)
 		}
 		// 执行漏洞规则库（nuclei/xray/afrog PoC，全部漏洞扫描）——条件同上（任务勾选或项目意图）
@@ -673,7 +669,7 @@ func (e *Engine) detectWeb(task *model.ScanTask, webURL, ip string, timeoutSec i
 
 	// 深度模式：URL / API 发现（从首页提取链接）
 	if task.Mode == "deep" {
-		e.discoverURLs(task, webID, webURL, body, timeoutSec)
+		e.discoverURLs(task, webID, webURL, fpBody, timeoutSec)
 	}
 }
 
@@ -982,7 +978,7 @@ func (e *Engine) spaceMapping(task *model.ScanTask, ips, domains []string) []str
 		recs, errs := mapper.QueryAll(t)
 		// 测绘资产先做存活性探测，仅存活的入库（测绘引擎索引可能含已失效的历史资产）
 		alive, dead := mapper.VerifyAlive(recs, maxInt(task.TimeoutSec, 3), 32)
-		nip, nd, np, nw := mapper.Import(e.store, task.ProjectID, task.ID, alive, apexRootsOf(task), task.FPIgnores)
+		nip, nd, np, nw := mapper.Import(e.store, task.ProjectID, task.ID, alive, apexRootsOf(task), task.FPIgnores, task.FPServers, task.FPTechs)
 		e.store.LogTask(task.ID, "info", fmt.Sprintf("空间测绘 %s：获得 %d 条记录，存活 %d 条（失效 %d 条未入库）；入库新增 IP %d / 域名 %d / 端口 %d / Web %d",
 			t, len(recs), len(alive), dead, nip, nd, np, nw))
 		for name, err := range errs {

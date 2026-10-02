@@ -28,3 +28,14 @@ func TestProbeWebGBKTitle(t *testing.T) {
 		t.Fatalf("GBK 标题乱码: %q", wr.Title)
 	}
 }
+
+// 标题实体解码：CMS 在 <title> 里写 HTML 实体（&#8211; &amp; 等）应按文本语义还原
+func TestExtractTitleEntities(t *testing.T) {
+	got := extractTitle("<html><head><title>物质科学原位中心 &#8211; 上海交通大学</title></head></html>")
+	if got != "物质科学原位中心 – 上海交通大学" {
+		t.Fatalf("实体未解码: %q", got)
+	}
+	if got := extractTitle("<title>A &amp; B &nbsp; C</title>"); got != "A & B   C" {
+		t.Fatalf("常见实体未解码: %q", got)
+	}
+}

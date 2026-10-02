@@ -218,3 +218,27 @@ func TestVerifyDarkBody(t *testing.T) {
 		t.Fatalf("empty body (unreachable) should not hit: %+v", v)
 	}
 }
+
+// 限额归一：负值归一为 0（0=无上限），正数原样保留（无强制上限）
+func TestNormalizeLimits(t *testing.T) {
+	cases := []struct {
+		inPages, inLinks     int
+		wantPages, wantLinks int
+	}{
+		{0, 0, 0, 0},
+		{-3, -1, 0, 0},
+		{1, 1, 1, 1},
+		{50, 50, 50, 50},
+		{9999, 12345, 9999, 12345},
+		{999999, 999999, 999999, 999999},
+		{1000000, 2000000, 1000000, 2000000},
+	}
+	for _, c := range cases {
+		st := Settings{MaxPages: c.inPages, MaxLinks: c.inLinks}
+		st.NormalizeLimits()
+		if st.MaxPages != c.wantPages || st.MaxLinks != c.wantLinks {
+			t.Fatalf("in(%d,%d) got(%d,%d) want(%d,%d)",
+				c.inPages, c.inLinks, st.MaxPages, st.MaxLinks, c.wantPages, c.wantLinks)
+		}
+	}
+}

@@ -17,6 +17,12 @@ func Normalize(body []byte, contentType string) []byte {
 	if utf8.Valid(body) {
 		return body
 	}
+	// 内容绝大部分是合法 UTF-8（仅个别坏字节）→ 按坏字节剔除处理：
+	// 常见于"声明 GBK 实发 UTF-8"的错配站点（响应头/meta 声明与实际编码不符），
+	// 若按声明字符集整页解码会把全部中文变成乱码（GBK 解码 UTF-8 字节的典型症状）
+	if utf8ValidCoverage(body) >= 0.9 {
+		return bytes.ToValidUTF8(body, []byte("?"))
+	}
 	encs := []encoding.Encoding{simplifiedchinese.GBK, simplifiedchinese.GB18030}
 	if ct := strings.ToLower(contentType); strings.Contains(ct, "gb2312") || strings.Contains(ct, "gbk") {
 		encs = []encoding.Encoding{simplifiedchinese.GB18030, simplifiedchinese.GBK}
@@ -27,4 +33,24 @@ func Normalize(body []byte, contentType string) []byte {
 		}
 	}
 	return bytes.ToValidUTF8(body, []byte("?"))
+}
+
+// utf8ValidCoverage 统计字节流中属于合法 UTF-8 序列的字节占比：
+// 真 GBK 中文页按 UTF-8 严格解码几乎处处断链（占比通常远低于一半），
+// 而带个别坏字节的 UTF-8 页占比接近 1，以此区分两种情形
+func utf8ValidCoverage(b []byte) float64 {
+	if len(b) == 0 {
+		return 1
+	}
+	valid := 0
+	for i := 0; i < len(b); {
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++ // 非法字节
+			continue
+		}
+		valid += size
+		i += size
+	}
+	return float64(valid) / float64(len(b))
 }

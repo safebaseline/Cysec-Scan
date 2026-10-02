@@ -55,7 +55,7 @@ func (e *Engine) SubmitAutoScan(projectID int64, url string) {
 // 合成任务 ID=0：检测产生的漏洞正常入库与记变化，任务日志由 store 层过滤非法 ID 不落库。
 func (e *Engine) runAutoScan(j autoScanJob) {
 	timeout := maxInt(e.cfg.Scan.TimeoutSeconds, 5)
-	task := &model.ScanTask{ProjectID: j.projectID, Mode: "custom", Phases: "collect,weakness", TimeoutSec: timeout, FPIgnores: e.store.GetFPAssets(j.projectID)}
+	task := &model.ScanTask{ProjectID: j.projectID, Mode: "custom", Phases: "collect,weakness", TimeoutSec: timeout, FPIgnores: e.store.GetFPAssets(j.projectID), FPServers: e.store.GetFPServers(j.projectID), FPTechs: e.store.GetFPTechs(j.projectID)}
 	// 误报资产配置：命中则整条跳过（与任务路径同规则）
 	if store.FPAssetIgnored(task.FPIgnores, "web", j.url) {
 		return

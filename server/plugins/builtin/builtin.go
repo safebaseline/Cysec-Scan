@@ -22,10 +22,11 @@ func init() {
 	plugins.RegisterResolver(&goResolver{})
 	plugins.RegisterMapper(&localMapper{})
 	plugins.RegisterFingerprinter(&ruleFingerprinter{})
-	// 漏洞检测链 = 漏洞规则库（nuclei/xray/afrog PoC）+ 敏感路径检测 + WIH JS 敏感信息检测。
+	// 漏洞检测链 = 漏洞规则库（nuclei/xray/afrog PoC）+ 敏感路径检测。
+	// WIH 敏感信息检测归属弱点管理：随 runWeaknessScan 全站爬取执行
+	// （覆盖每个爬取页面与全站发现的每个 JS 文件），不再作为独立 RiskScanner 注册。
 	// 内置的 HTTP 安全头 / SSL/TLS / 组件版本检测已按需求移除，不再注册。
 	plugins.RegisterRiskScanner(&leakRiskScanner{})
-	plugins.RegisterRiskScanner(&wihRiskScanner{})
 }
 
 // ---------- 存活探测（TCP Ping，避免依赖原始套接字权限） ----------

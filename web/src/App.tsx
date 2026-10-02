@@ -44,7 +44,7 @@ function cell(v: any): ReactNode { if (v === null || v === undefined || v === ''
 
 // NumInput 手动输入模式的正整数输入框：实时过滤非数字字符与前导零、超上限截断，
 // 失焦时为空/0 则回落到 min。type=text + 数字键盘（type=number 会静默吞掉非法字符且允许 e/-）。
-function NumInput({ value, onChange, min = 1, max, width, placeholder }: { value: number; onChange: (v: number) => void; min?: number; max?: number; width?: number; placeholder?: string }) {
+function NumInput({ value, onChange, min = 1, max, width, placeholder, deferCommit }: { value: number; onChange: (v: number) => void; min?: number; max?: number; width?: number; placeholder?: string; deferCommit?: boolean }) {
   const sanitize = (s: string): number => {
     const digits = s.replace(/\D/g, '').replace(/^0+/, '');
     if (digits === '') return 0;
@@ -52,17 +52,47 @@ function NumInput({ value, onChange, min = 1, max, width, placeholder }: { value
     if (max && n > max) n = max;
     return n;
   };
+  // deferCommit：输入过程中只存草稿，失焦或回车才提交（避免逐键触发外部副作用，如翻页处改每页条数即重拉列表）
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const shown = deferCommit && editing ? draft : String(value || '');
+  const commit = () => {
+    setEditing(false);
+    const n = sanitize(draft);
+    onChange(n || min); // 清空失焦回落 min（与即时模式一致）
+  };
   return <input type="text" inputMode="numeric" placeholder={placeholder}
-    value={value || ''} style={width ? { width } : undefined}
-    onChange={(e) => onChange(sanitize(e.target.value))}
-    onBlur={() => { if (!value) onChange(min); }} />;
+    value={shown} style={width ? { width } : undefined}
+    onFocus={() => { if (deferCommit) { setEditing(true); setDraft(String(value || '')); } }}
+    onChange={(e) => { if (deferCommit) { setEditing(true); setDraft(e.target.value); } else onChange(sanitize(e.target.value)); }}
+    onBlur={() => { if (deferCommit) { if (editing) commit(); } else if (!value) onChange(min); }}
+    onKeyDown={(e) => { if (deferCommit && e.key === 'Enter') { e.preventDefault(); (e.target as HTMLInputElement).blur(); } }} />;
 }
 
-// 分页：每页条数与后端 limit/offset 对应
-const PAGE_SIZE = 20;
-function Pager({ total, page, setPage }: { total: number; page: number; setPage: (p: number) => void }) {
-  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  if (total <= PAGE_SIZE) return null;
+// 分页：每页条数与后端 limit/offset 对应；每页条数在翻页处可调（localStorage 持久化，后端上限 1000，界面限 1-500）
+const PAGE_SIZE_DEFAULT = 20;
+function usePageSize(): [number, (n: number) => void] {
+  const [size, setSizeState] = useState<number>(() => {
+    const v = parseInt(localStorage.getItem('cysec.pageSize') || '', 10);
+    return v >= 1 && v <= 500 ? v : PAGE_SIZE_DEFAULT;
+  });
+  const setSize = (n: number) => {
+    const v = Math.min(500, Math.max(1, n || PAGE_SIZE_DEFAULT));
+    localStorage.setItem('cysec.pageSize', String(v));
+    setSizeState(v);
+  };
+  return [size, setSize];
+}
+function Pager({ total, page, setPage, size, setSize }: { total: number; page: number; setPage: (p: number) => void; size?: number; setSize?: (n: number) => void }) {
+  const ps = size || PAGE_SIZE_DEFAULT;
+  const pages = Math.max(1, Math.ceil(total / ps));
+  if (total <= ps) {
+    if (!setSize) return null;
+    // 单页即可容纳时只保留每页条数调节（失焦提交）
+    return (<div className="pager">
+      <span className="muted">每页 <NumInput width={56} value={ps} min={1} max={500} deferCommit onChange={(v) => { setSize(Math.max(1, v || PAGE_SIZE_DEFAULT)); setPage(1); }} /> 条</span>
+    </div>);
+  }
   const cur = Math.min(Math.max(1, page), pages);
   const start = Math.max(1, Math.min(cur - 2, pages - 4));
   const nums: number[] = []; for (let i = start; i <= Math.min(pages, start + 4); i++) nums.push(i);
@@ -73,6 +103,7 @@ function Pager({ total, page, setPage }: { total: number; page: number; setPage:
     {start + 4 < pages && <><span className="muted">…</span><button className={cur === pages ? 'active' : ''} onClick={() => setPage(pages)}>{pages}</button></>}
     <button disabled={cur >= pages} onClick={() => setPage(cur + 1)}>下一页 ›</button>
     <span className="muted">第 {cur}/{pages} 页</span>
+    {setSize && <span className="muted">每页 <NumInput width={56} value={ps} min={1} max={500} deferCommit onChange={(v) => { setSize(Math.max(1, v || PAGE_SIZE_DEFAULT)); setPage(1); }} /> 条</span>}
   </div>);
 }
 // 通用中英文标签映射
@@ -222,21 +253,42 @@ const ASSET_EXPORT_TYPE: Record<string, string> = { ip: 'ips', domain: 'domains'
 function Assets({ pid }: { pid: number }) {
   const [tab, setTab] = useState('ip');
   const [fpText, setFpText] = useState(''); const [fpMsg, setFpMsg] = useState('');
-  useEffect(() => { api.getFPAssets(pid).then((r) => setFpText((r.items || []).join('\n'))).catch(() => undefined); setFpMsg(''); }, [pid]);
-  const saveFP = async () => { const items = fpText.split('\n').map((x: string) => x.trim()).filter(Boolean); try { const r = await api.setFPAssets(pid, items); const c = r.cleaned || {}; const n = (c.ips || 0) + (c.domains || 0) + (c.webs || 0) + (c.urls || 0); setFpMsg('已保存（后续命中不再入库）' + (n > 0 ? '；已清理存量：IP ' + (c.ips || 0) + ' / 域名 ' + (c.domains || 0) + ' / Web ' + (c.webs || 0) + ' / URL ' + (c.urls || 0) : '')); } catch (e: any) { setFpMsg(e.message); } };
+  const [fpSrvText, setFpSrvText] = useState('');
+  const [fpTechText, setFpTechText] = useState('');
+  useEffect(() => { api.getFPAssets(pid).then((r) => setFpText((r.items || []).join('\n'))).catch(() => undefined); api.getFPServers(pid).then((r) => setFpSrvText((r.items || []).join('\n'))).catch(() => undefined); api.getFPTechs(pid).then((r) => setFpTechText((r.items || []).join('\n'))).catch(() => undefined); setFpMsg(''); }, [pid]);
+  const saveFP = async () => {
+    const items = fpText.split('\n').map((x: string) => x.trim()).filter(Boolean);
+    const servers = fpSrvText.split('\n').map((x: string) => x.trim()).filter(Boolean);
+    const techs = fpTechText.split('\n').map((x: string) => x.trim()).filter(Boolean);
+    try {
+      const r = await api.setFPAssets(pid, items); const c = r.cleaned || {};
+      const n = (c.ips || 0) + (c.domains || 0) + (c.webs || 0) + (c.urls || 0);
+      let msg = '已保存（后续命中不再入库）' + (n > 0 ? '；已清理存量：IP ' + (c.ips || 0) + ' / 域名 ' + (c.domains || 0) + ' / Web ' + (c.webs || 0) + ' / URL ' + (c.urls || 0) : '');
+      try {
+        const rs = await api.setFPServers(pid, servers); const cs = rs.cleaned || {};
+        if (cs.webs > 0) msg += '；服务器类型清理 Web ' + cs.webs;
+      } catch { /* 服务器类型保存失败不阻断主配置提示 */ }
+      try {
+        const rt = await api.setFPTechs(pid, techs); const ct = rt.cleaned || {};
+        if (ct.webs > 0) msg += '；技术栈清理 Web ' + ct.webs;
+      } catch { /* 技术栈保存失败不阻断主配置提示 */ }
+      setFpMsg(msg);
+    } catch (e: any) { setFpMsg(e.message); }
+  };
   const [q, setQ] = useState('');
   const [pg, setPg] = useState(1);
+  const [pSize, setPSize] = usePageSize();
   const [data, setData] = useState<any>({ items: [], total: 0 });
   const [detail, setDetail] = useState<any>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const tkAssets = useTopicTick('assets');
 
   useEffect(() => {
-    api.listAssets(pid, tab, q, PAGE_SIZE, (pg - 1) * PAGE_SIZE).then((d) => {
+    api.listAssets(pid, tab, q, pSize, (pg - 1) * pSize).then((d) => {
       setData(d);
       if (!(d.items || []).length && pg > 1) setPg(pg - 1); // 删除后当前页为空则回退
     }).catch(() => undefined);
-  }, [pid, tab, q, pg, refreshKey, tkAssets]);
+  }, [pid, tab, q, pg, pSize, refreshKey, tkAssets]);
 
   const columns: Record<string, string[]> = {
     ip: ['ip', 'network', 'alive', 'probe_method', 'latency_ms', 'risk_score', 'source'],
@@ -259,9 +311,11 @@ function Assets({ pid }: { pid: number }) {
     <div>
       <Card title="误报资产配置（本项目，命中不入库）"><div className="form">
       <div className="toolbar">
-        <textarea rows={3} style={{ width: 480 }} placeholder={'每行一条：域名根（xxx.example.cn，含全部子域）/ IP / CIDR（192.0.2.0/24）/ URL 前缀'} value={fpText} onChange={(e) => setFpText(e.target.value)} />
+        <textarea rows={3} style={{ width: 400 }} placeholder={'每行一条：域名根（xxx.example.cn，含全部子域）/ IP / CIDR（192.0.2.0/24）/ URL 前缀'} value={fpText} onChange={(e) => setFpText(e.target.value)} />
+        <textarea rows={3} style={{ width: 250 }} placeholder={'服务器类型过滤：每行一条（子串匹配 Server 头，如 nginx）'} value={fpSrvText} onChange={(e) => setFpSrvText(e.target.value)} />
+        <textarea rows={3} style={{ width: 250 }} placeholder={'技术栈过滤：每行一条（子串匹配指纹，如 安恒云 WAF）'} value={fpTechText} onChange={(e) => setFpTechText(e.target.value)} />
         <button onClick={saveFP}>保存</button>{fpMsg && <span className="muted">{fpMsg}</span>}</div>
-      <p className="hint">生效范围：端口扫描发现的 IP、子域名爆破/证书收集、空间测绘导入、Web 资产识别；保存时自动清理已入库的匹配资产（IP 含端口、Web 含其 URL 与指纹）。</p></div></Card>
+      <p className="hint">生效范围：端口扫描发现的 IP、子域名爆破/证书收集、空间测绘导入、Web 资产识别；保存时自动清理已入库的匹配资产（IP 含端口、Web 含其 URL 与指纹）。服务器类型按 Server 头子串命中（如 nginx 匹配 nginx/1.22.0）；技术栈按识别指纹子串命中（如 安恒云 WAF），命中的 Web 资产不入库并清理存量。</p></div></Card>
       <div className="toolbar">
         {ASSET_TABS.map(([k, lbl]) => (
           <button key={k} className={tab === k ? 'active' : ''} onClick={() => { setTab(k); setPg(1); }}>{lbl}</button>
@@ -279,7 +333,7 @@ function Assets({ pid }: { pid: number }) {
           onRow={tab === 'ip' ? (r) => setDetail(r.ip) : undefined}
           actions={(r: any) => <button onClick={() => handleDelete(r)}>删除</button>}
         />
-        <Pager total={data.total || 0} page={pg} setPage={setPg} />
+        <Pager total={data.total || 0} page={pg} setPage={setPg} size={pSize} setSize={setPSize} />
       </Card>
       {detail && <IPDetail pid={pid} ip={detail} onClose={() => setDetail(null)} />}
     </div>
@@ -303,13 +357,14 @@ function downloadExport(pid: number, type: string, format: string) {
 const MARK_LABEL: Record<string, string> = { confirmed: '实报', false_positive: '误报', ignored: '忽略', '': '未标记' };
 function Vulns({ pid }: { pid: number }) { const [sev, setSev] = useState(''); const [q, setQ] = useState(''); const [markFilter, setMarkFilter] = useState(''); const [data, setData] = useState<any>({ items: [] }); const [detail, setDetail] = useState<any>(null);
   const [pg, setPg] = useState(1);
+  const [pSize, setPSize] = usePageSize();
   const [aiBusy, setAiBusy] = useState(0); const [aiMsg, setAiMsg] = useState('');
-  const fetchPage = (page: number) => api.vulns(pid, sev, q, markFilter, PAGE_SIZE, (page - 1) * PAGE_SIZE).then((d) => {
+  const fetchPage = (page: number) => api.vulns(pid, sev, q, markFilter, pSize, (page - 1) * pSize).then((d) => {
     setData(d);
     if (!(d.items || []).length && page > 1) setPg(page - 1); // 删除后当前页为空则回退
   }).catch(() => undefined);
   const tkVulns = useTopicTick('vulns');
-  useEffect(() => { fetchPage(pg); }, [pid, sev, q, markFilter, pg, tkVulns]);
+  useEffect(() => { fetchPage(pg); }, [pid, sev, q, markFilter, pg, pSize, tkVulns]);
   const refresh = () => fetchPage(pg);
   const doMark = async (id: number, mark: string) => { try { await api.vulnMark(id, mark); await refresh(); if (detail?.id === id) setDetail(await api.vulnDetail(id)); } catch (e: any) { alert(e.message); } };
   const [aiAllBusy, setAiAllBusy] = useState(false);
@@ -352,7 +407,7 @@ function Vulns({ pid }: { pid: number }) { const [sev, setSev] = useState(''); c
         {v.mark !== 'false_positive' && <button onClick={() => doMark(v.id, 'false_positive')}>误报</button>}
         {v.mark && v.mark !== '' && <button onClick={() => doMark(v.id, '')}>取消</button>}
         <button onClick={() => doDelete(v.id)}>删除</button></span>)} />
-      <Pager total={data.total || 0} page={pg} setPage={setPg} />
+      <Pager total={data.total || 0} page={pg} setPage={setPg} size={pSize} setSize={setPSize} />
       {aiMsg && <div className="ok" style={{ marginTop: 6 }}>{aiMsg}</div>}
       <div className="muted" style={{ marginTop: 6 }}>点击行查看详情；右侧标记或 AI 研判</div></Card>
     {detail && (<div className="modal" onClick={() => setDetail(null)}><div className="modal-body" onClick={(e) => e.stopPropagation()}>
@@ -378,7 +433,7 @@ function Vulns({ pid }: { pid: number }) { const [sev, setSev] = useState(''); c
         <h4>响应报文</h4><pre className="logs">{detail.response || '（无）'}</pre></div></div></div>)}</div>); }
 
 function Tasks({ pid }: { pid: number }) { const [data, setData] = useState<any>({ items: [] }); const [showCreate, setShowCreate] = useState(false);
-  const [form, setForm] = useState<any>({ name: '', targets: '', mode: 'custom', ports: '', concurrency: 8, timeout_sec: 5, priority: 5, scan_interval: '', phases: ['collect', 'portscan', 'vulnscan'], subdomain_brute: true });
+  const [form, setForm] = useState<any>({ name: '', targets: '', mode: 'custom', ports: '', concurrency: 8, timeout_sec: 5, priority: 5, scan_interval: '', phases: ['collect', 'portscan', 'vulnscan'], subdomain_brute: true, weakness_types: ['darklink', 'brokenlink', 'sensword', 'wih'] });
   const [editId, setEditId] = useState<number | null>(null); // 非 null 时表单为编辑模式
   const [logs, setLogs] = useState<any[] | null>(null);
   const [logTaskId, setLogTaskId] = useState<number>(0); // 日志弹窗开关：>0 打开，关闭时清零（否则轮询会把弹窗填回来）
@@ -394,14 +449,16 @@ function Tasks({ pid }: { pid: number }) { const [data, setData] = useState<any>
     return () => { alive = false; clearInterval(t); };
   }, [logTaskId]);
   const closeLogs = () => { setLogTaskId(0); setLogs(null); };
-  const resetForm = () => { setEditId(null); setForm({ name: '', targets: '', mode: 'custom', ports: '', concurrency: 8, timeout_sec: 5, priority: 5, scan_interval: '', phases: ['collect', 'portscan', 'vulnscan'], subdomain_brute: true }); };
+  const resetForm = () => { setEditId(null); setForm({ name: '', targets: '', mode: 'custom', ports: '', concurrency: 8, timeout_sec: 5, priority: 5, scan_interval: '', phases: ['collect', 'portscan', 'vulnscan'], subdomain_brute: true, weakness_types: ['darklink', 'brokenlink', 'sensword', 'wih'] }); };
   const submit = async (e: React.FormEvent) => { e.preventDefault(); try {
-      const payload = { ...form, phases: (form.phases || []).join(','), mode: (form.phases || []).length ? 'custom' : form.mode };
+      const wts = (form.phases || []).includes('weakness') ? (form.weakness_types || []).filter((x: string) => ['darklink', 'brokenlink', 'sensword', 'wih'].includes(x)) : [];
+      const payload = { ...form, phases: (form.phases || []).join(','), weakness_types: wts.length && wts.length < 4 ? wts.join(',') : '', mode: (form.phases || []).length ? 'custom' : form.mode };
       if (editId) { await api.updateTask(editId, payload); } else { await api.createTask({ ...payload, project_id: pid, target_type: 'ip' }); }
       setShowCreate(false); resetForm(); refresh(); } catch (ex: any) { alert(ex.message); } };
   const PHASE_LABEL: Record<string, string> = { collect: '资产收集', portscan: '端口扫描', vulnscan: '漏洞扫描', weakness: '弱点检测', alive: 'Web资产存活检测' };
+  const WEAK_TYPE_LABEL: Record<string, string> = { darklink: '暗链', brokenlink: '坏链', sensword: '敏感字', wih: '敏感信息' };
   const legacyPhases = (m: string) => (m === 'quick' ? ['collect', 'portscan', 'alive'] : ['collect', 'portscan', 'vulnscan', 'weakness']);
-  const startEdit = (t: any) => { setEditId(t.id); setForm({ name: t.name || '', targets: t.targets || '', mode: t.mode || 'custom', ports: t.ports || '', concurrency: t.concurrency || 8, timeout_sec: t.timeout_sec || 5, priority: t.priority || 5, scan_interval: t.scan_interval || '', phases: t.phases ? t.phases.split(',').filter(Boolean) : legacyPhases(t.mode || 'standard'), subdomain_brute: t.phases ? !!t.subdomain_brute : true }); setShowCreate(true); };
+  const startEdit = (t: any) => { setEditId(t.id); setForm({ name: t.name || '', targets: t.targets || '', mode: t.mode || 'custom', ports: t.ports || '', concurrency: t.concurrency || 8, timeout_sec: t.timeout_sec || 5, priority: t.priority || 5, scan_interval: t.scan_interval || '', phases: t.phases ? t.phases.split(',').filter(Boolean) : legacyPhases(t.mode || 'standard'), subdomain_brute: t.phases ? !!t.subdomain_brute : true, weakness_types: t.weakness_types ? t.weakness_types.split(',').filter(Boolean) : ['darklink', 'brokenlink', 'sensword', 'wih'] }); setShowCreate(true); };
   return (<div><div className="toolbar"><span className="muted">每 4 秒刷新</span><button onClick={() => { if (editId) resetForm(); setShowCreate(!showCreate); }}>+ 创建任务</button></div>
     {showCreate && (<Card title={editId ? '编辑任务 #' + editId : '创建扫描任务'}><form className="form" onSubmit={submit}>
       <input placeholder="任务名称" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required />
@@ -428,6 +485,19 @@ function Tasks({ pid }: { pid: number }) { const [data, setData] = useState<any>
           onChange={(e) => setForm({ ...form, phases: e.target.checked ? [...(form.phases || []), 'portscan'] : (form.phases || []).filter((x: string) => x !== 'portscan') })} />端口扫描</label>
         {(form.phases || []).includes('portscan') && (<label>端口范围<input placeholder="空=默认（Top1000）" value={form.ports} onChange={(e) => setForm({ ...form, ports: e.target.value })} /></label>)}
       </div>)}
+      {(form.phases || []).includes('weakness') && (<div className="form-row" style={{ paddingLeft: 12 }}>
+        {(['darklink', 'brokenlink', 'sensword', 'wih'] as string[]).map((wt) => (
+          <label key={wt} className="inline">
+            <input type="checkbox" title="弱点检测子项（不勾选即跳过该类检测）" checked={(form.weakness_types || []).includes(wt)}
+              onChange={(e) => {
+                let wts = e.target.checked ? [...(form.weakness_types || []), wt] : (form.weakness_types || []).filter((x: string) => x !== wt);
+                if (!wts.length) { wts = ['darklink', 'brokenlink', 'sensword', 'wih']; } // 至少保留一项：全不选等同全选
+                setForm({ ...form, weakness_types: wts });
+              }} />
+            {WEAK_TYPE_LABEL[wt]}
+          </label>
+        ))}
+      </div>)}
       <div className="form-row">
         <label>并发<NumInput value={form.concurrency} min={1} onChange={(v) => setForm({ ...form, concurrency: v })} /></label>
         <label>超时(秒)<NumInput value={form.timeout_sec} min={1} onChange={(v) => setForm({ ...form, timeout_sec: v })} /></label>
@@ -436,7 +506,7 @@ function Tasks({ pid }: { pid: number }) { const [data, setData] = useState<any>
         {!['','8h','24h','1w'].includes(form.scan_interval) && (<label>小时<NumInput width={70} value={parseInt(form.scan_interval) || 1} min={1} max={8760} onChange={(v) => setForm({ ...form, scan_interval: v + 'h' })} /></label>)}
       </div><button type="submit">{editId ? '保存修改' : '提交'}</button>{editId && <button type="button" onClick={() => { setShowCreate(false); resetForm(); }}>取消编辑</button>}</form></Card>)}
     <Card><Table cols={['id', 'name', 'mode', 'scan_interval', 'status', 'progress', 'created_at']}
-      rows={(data.items || []).map((t: any) => ({ ...t, mode: t.phases ? (t.phases.split(',').filter(Boolean).map((x: string) => PHASE_LABEL[x] || x).join('+')) : t.mode, scan_interval: t.scan_interval || '-' }))}
+      rows={(data.items || []).map((t: any) => ({ ...t, mode: t.phases ? (t.phases.split(',').filter(Boolean).map((x: string) => x === 'weakness' && t.weakness_types ? ('弱点检测[' + t.weakness_types.split(',').filter(Boolean).map((w: string) => WEAK_TYPE_LABEL[w] || w).join('/') + ']') : (PHASE_LABEL[x] || x)).join('+')) : t.mode, scan_interval: t.scan_interval || '-' }))}
       actions={(t: any) => (<span>
         {t.status === 'running' && <button onClick={() => api.taskAction(t.id, 'pause').then(refresh)}>暂停</button>}
         {t.status === 'paused' && <button onClick={() => api.taskAction(t.id, 'resume').then(refresh)}>恢复</button>}
@@ -463,13 +533,14 @@ function Monitor({ pid }: { pid: number }) { const [data, setData] = useState<an
 
 // 弱点管理：链接爬取（暗链/坏链/敏感字）+ WIH JS 敏感信息检测结果归并展示
 function WeaknessPanel({ pid }: { pid: number }) { const [rows, setRows] = useState<any[]>([]); const [total, setTotal] = useState(0); const [pg, setPg] = useState(1);
+  const [pSize, setPSize] = usePageSize();
   const [type, setType] = useState(''); const [q, setQ] = useState(''); const [msg, setMsg] = useState(''); const [markF, setMarkF] = useState('');
   const [aiBusy, setAiBusy] = useState(0); const [aiAllBusy, setAiAllBusy] = useState(false);
   const [detail, setDetail] = useState<any>(null);
   const [cfg, setCfg] = useState<any>(null);
   useEffect(() => { setPg(1); }, [pid, type, markF]);
   const tkWeak = useTopicTick('weaknesses');
-  useEffect(() => { const t = setTimeout(() => { api.weaknesses(pid, pg, 20, q, type, markF).then((d) => { setRows(d.items || []); setTotal(d.total || 0); if (!(d.items || []).length && pg > 1) setPg(pg - 1); }).catch(() => undefined); }, q ? 300 : 0); return () => clearTimeout(t); }, [pid, pg, q, type, markF, tkWeak]);
+  useEffect(() => { const t = setTimeout(() => { api.weaknesses(pid, pg, pSize, q, type, markF).then((d) => { setRows(d.items || []); setTotal(d.total || 0); if (!(d.items || []).length && pg > 1) setPg(pg - 1); }).catch(() => undefined); }, q ? 300 : 0); return () => clearTimeout(t); }, [pid, pg, pSize, q, type, markF, tkWeak]);
   const doMark = async (id: number, mark: string) => { try { await api.weaknessMark(id, mark); setRows(rows.map((x) => x.id === id ? { ...x, mark } : x)); if (detail?.id === id) setDetail({ ...detail, mark }); } catch (e: any) { setMsg(e.message); } };
   const doAI = async (id: number) => { setAiBusy(id); setMsg(''); try { const v = await api.weaknessAI(id); setRows(rows.map((x) => x.id === id ? { ...x, mark: v.mark, ai_mark: v.mark, ai_confidence: v.confidence, ai_reasoning: v.reasoning } : x)); if (detail?.id === id) setDetail({ ...detail, mark: v.mark, ai_mark: v.mark, ai_confidence: v.confidence, ai_reasoning: v.reasoning }); setMsg('AI 研判：' + (v.mark || '-') + '（' + (v.confidence || '') + '）' + (v.reasoning || '')); } catch (e: any) { setMsg('AI 失败: ' + e.message); } finally { setAiBusy(0); } };
   const doAIAll = async () => { setAiAllBusy(true); setMsg(''); try { const r = await api.weaknessAIAll(pid); setMsg(r.count > 0 ? `AI 批量研判已启动：${r.count} 个弱点` : '无未标记弱点需要研判'); if (r.count > 0) setTimeout(() => setPg(1), 30000); } catch (e: any) { setMsg('AI 失败: ' + e.message); } finally { setAiAllBusy(false); } };
@@ -537,7 +608,7 @@ function WeaknessPanel({ pid }: { pid: number }) { const [rows, setRows] = useSt
           <button onClick={() => doMark(r.id, 'false_positive')}>误报</button>
           {r.mark && <button onClick={() => doMark(r.id, '')}>取消</button>}
           <button onClick={() => { api.weaknessDelete(r.id).then(() => { setTotal(total - 1); setRows(rows.filter((x) => x.id !== r.id)); }); }}>删除</button></span>)} />
-      <Pager total={total} page={pg} setPage={setPg} />
+      <Pager total={total} page={pg} setPage={setPg} size={pSize} setSize={setPSize} />
       {msg && <div className="muted" style={{ marginTop: 6 }}>{msg}</div>}</Card>
     {detail && (<div className="modal" onClick={() => setDetail(null)}><div className="modal-body" onClick={(e) => e.stopPropagation()}>
       <div className="modal-head"><h3>弱点详情</h3><button onClick={() => setDetail(null)}>关闭</button></div>
@@ -566,8 +637,8 @@ function WeaknessPanel({ pid }: { pid: number }) { const [rows, setRows] = useSt
       <div className="toolbar"><label className="inline"><input type="checkbox" checked={!!cfg.enabled} onChange={(e) => setCfg({ ...cfg, enabled: e.target.checked })} />扫描时执行弱点检测（链接爬取/暗链/坏链/敏感字/敏感信息）</label>
         <label className="inline"><input type="checkbox" checked={!cfg.dark_verify_disabled} onChange={(e) => setCfg({ ...cfg, dark_verify_disabled: !e.target.checked })} />暗链目标内容核验（隐藏外链请求目标页并命中暗链关键词才报）</label></div>
       <div className="toolbar">
-        <label>每站点最大爬取页面数<NumInput width={80} value={cfg.max_pages || 50} min={1} max={9999} onChange={(v) => setCfg({ ...cfg, max_pages: v })} /></label>
-        <label>每站点最大检查链接数<NumInput width={80} value={cfg.max_links || 50} min={1} max={9999} onChange={(v) => setCfg({ ...cfg, max_links: v })} /></label></div>
+        <label>每站点最大爬取页面数（0=无限制）<NumInput width={90} value={cfg.max_pages || ''} min={0} placeholder="无上限" onChange={(v) => setCfg({ ...cfg, max_pages: v })} /></label>
+        <label>每站点最大检查链接数（0=无限制）<NumInput width={90} value={cfg.max_links || ''} min={0} placeholder="无上限" onChange={(v) => setCfg({ ...cfg, max_links: v })} /></label></div>
       <div className="form-row">
         <label>词库·手动部分（每行一个；敏感字与暗链关键词共用，与下方订阅词库合并生效）<textarea rows={6} style={{ width: 320 }} value={(cfg.sensitive_words || []).join('\n')} onChange={(e) => setCfg({ ...cfg, sensitive_words: e.target.value.split('\n').map((x: string) => x.trim()).filter(Boolean) })} /></label>
         <label>坏链忽略域名（后缀匹配，不探测，每行一个）<textarea rows={6} style={{ width: 320 }} value={(cfg.broken_ignore_hosts || []).join('\n')} onChange={(e) => setCfg({ ...cfg, broken_ignore_hosts: e.target.value.split('\n').map((x: string) => x.trim()).filter(Boolean) })} /></label></div>
@@ -618,9 +689,10 @@ function WeaknessPanel({ pid }: { pid: number }) { const [rows, setRows] = useSt
 
 // 日志管理：用户操作日志 / 登录日志 / 代理故障切换日志（system_logs 统一视图）
 function LogsPanel() { const [rows, setRows] = useState<any[]>([]); const [total, setTotal] = useState(0); const [pg, setPg] = useState(1);
+  const [pSize, setPSize] = usePageSize();
   const [type, setType] = useState(''); const [q, setQ] = useState(''); const [msg, setMsg] = useState('');
   useEffect(() => { setPg(1); }, [type]);
-  useEffect(() => { const t = setTimeout(() => { api.systemLogs(pg, 20, q, type).then((d) => { setRows(d.items || []); setTotal(d.total || 0); if (!(d.items || []).length && pg > 1) setPg(pg - 1); }).catch(() => undefined); }, q ? 300 : 0); return () => clearTimeout(t); }, [pg, q, type]);
+  useEffect(() => { const t = setTimeout(() => { api.systemLogs(pg, pSize, q, type).then((d) => { setRows(d.items || []); setTotal(d.total || 0); if (!(d.items || []).length && pg > 1) setPg(pg - 1); }).catch(() => undefined); }, q ? 300 : 0); return () => clearTimeout(t); }, [pg, pSize, q, type]);
   const TYPES: [string, string][] = [['', '全部'], ['op', '操作日志'], ['login', '登录日志'], ['proxy_health', '代理切换日志'], ['console', 'Console 运行日志']];
   return (<Card title="日志管理"><div className="toolbar">
     {TYPES.map(([v, l]) => (<button key={v} className={type === v ? 'active' : ''} onClick={() => setType(v)}>{l}</button>))}
@@ -628,13 +700,14 @@ function LogsPanel() { const [rows, setRows] = useState<any[]>([]); const [total
     <span className="muted">共 {total} 条</span>
     <button style={{ marginLeft: 'auto' }} onClick={async () => { if (await askConfirm('确认清空全部系统日志？')) { const r = await api.systemLogsClear(); setMsg('已清空 ' + (r.deleted || 0) + ' 条'); setPg(1); } }}>清空</button></div>
     <Table cols={['created_at', 'username', 'action', 'object', 'client_ip', 'result']} rows={rows} />
-    <Pager total={total} page={pg} setPage={setPg} />
+    <Pager total={total} page={pg} setPage={setPg} size={pSize} setSize={setPSize} />
     {msg && <div className="muted" style={{ marginTop: 6 }}>{msg}</div>}</Card>); }
 
 function Changes({ pid }: { pid: number }) { const [rows, setRows] = useState<any[]>([]); const [total, setTotal] = useState(0); const [pg, setPg] = useState(1);
+  const [pSize, setPSize] = usePageSize();
   const [q, setQ] = useState(''); const [type, setType] = useState(''); const [change, setChange] = useState('');
   useEffect(() => { setPg(1); }, [pid]);
-  useEffect(() => { const t = setTimeout(() => { api.changes(pid, pg, 20, q, type, change).then((d) => { setRows(d.items || []); setTotal(d.total || 0); if (!(d.items || []).length && pg > 1) setPg(pg - 1); }).catch(() => undefined); }, q ? 300 : 0); return () => clearTimeout(t); }, [pid, pg, q, type, change]);
+  useEffect(() => { const t = setTimeout(() => { api.changes(pid, pg, pSize, q, type, change).then((d) => { setRows(d.items || []); setTotal(d.total || 0); if (!(d.items || []).length && pg > 1) setPg(pg - 1); }).catch(() => undefined); }, q ? 300 : 0); return () => clearTimeout(t); }, [pid, pg, pSize, q, type, change]);
   return (<Card title="资产变化记录"><div className="toolbar">
     <input className="search" placeholder="搜索资产 / 详情…" value={q} onChange={(e) => { setQ(e.target.value); setPg(1); }} />
     <select value={type} onChange={(e) => { setType(e.target.value); setPg(1); }}>
@@ -644,7 +717,7 @@ function Changes({ pid }: { pid: number }) { const [rows, setRows] = useState<an
       <option value="">全部变化</option><option value="add">新增</option><option value="remove">移除</option></select>
     <span className="muted">共 {total} 条</span></div>
     <Table cols={['created_at', 'change', 'asset_type', 'asset', 'detail']} rows={rows} />
-    <Pager total={total} page={pg} setPage={setPg} /></Card>); }
+    <Pager total={total} page={pg} setPage={setPg} size={pSize} setSize={setPSize} /></Card>); }
 
 function ImportPanel({ pid }: { pid: number }) { const [content, setContent] = useState(''); const [msg, setMsg] = useState('');
   const submit = async (e: React.FormEvent) => { e.preventDefault(); try { const r = await api.importAssets(pid, content, 'mixed'); setMsg(`IP ${r.ips}（新增 ${r.new_ips}），域名 ${r.domains}，URL ${r.urls}`); setContent(''); } catch (ex: any) { setMsg(ex.message); } };
@@ -1002,7 +1075,7 @@ function WihPanel() { const [cfg, setCfg] = useState<any>(null); const [msg, set
   if (!cfg) return null;
   return (<Card title="敏感信息检测"><div className="toolbar">
     <label className="inline"><input type="checkbox" checked={!!cfg.enabled_in_scan} onChange={(e) => setCfg({ ...cfg, enabled_in_scan: e.target.checked })} />扫描时执行（随勾选"弱点检测"的任务）</label>
-    <label>每站点 JS 上限<input type="number" style={{ width: 70 }} value={cfg.max_js_per_site} onChange={(e) => setCfg({ ...cfg, max_js_per_site: +e.target.value })} /></label>
+    <label>每站点 JS 上限（0=无限制）<NumInput width={80} value={cfg.max_js_per_site || ''} min={0} placeholder="无上限" onChange={(v) => setCfg({ ...cfg, max_js_per_site: v })} /></label>
     <button onClick={() => save(cfg)}>保存</button>
     <button onClick={addRule}>＋ 规则</button>
     <span className="muted">共 {cfg.rules.length} 条 · 启用 {cfg.rules.filter((r: any) => r.enabled).length} 条</span>
@@ -1029,6 +1102,7 @@ function VulnRules() { const [data, setData] = useState<any>({ items: [], total:
   const [mirrorCustomUI, setMirrorCustomUI] = useState(false); // 下拉切到"自定义"时展示自定义输入框（未保存前不影响生效值）
   const [filters, setFilters] = useState({ source: '', severity: '', enabled: '', supported: '', q: '' });
   const [pg, setPg] = useState(1);
+  const [pSize, setPSize] = usePageSize();
   const setF = (patch: any) => { setFilters({ ...filters, ...patch }); setPg(1); };
   const [settings, setSettings] = useState<any>({ enabled_in_scan: false, max_per_target: 20 });
   const [detail, setDetail] = useState<any>(null);
@@ -1038,8 +1112,8 @@ function VulnRules() { const [data, setData] = useState<any>({ items: [], total:
   const [watcher, setWatcher] = useState<any>(null);
   const [poc, setPoc] = useState<any>({ path: '', entries: [] }); const [pocMsg, setPocMsg] = useState<any>(null);
   const dirInputRef = useRef<HTMLInputElement>(null);
-  const refresh = () => { const p = new URLSearchParams(Object.entries(filters).filter(([, v]) => v !== '') as any); p.set('limit', String(PAGE_SIZE)); p.set('offset', String((pg - 1) * PAGE_SIZE)); api.vulnRules(p.toString()).then((d) => { setData(d); if (!(d.items || []).length && pg > 1) setPg(pg - 1); }).catch(() => undefined); api.vulnRuleStats().then(setStats).catch(() => undefined); };
-  useEffect(refresh, [filters.source, filters.severity, filters.enabled, filters.supported, filters.q, pg]);
+  const refresh = () => { const p = new URLSearchParams(Object.entries(filters).filter(([, v]) => v !== '') as any); p.set('limit', String(pSize)); p.set('offset', String((pg - 1) * pSize)); api.vulnRules(p.toString()).then((d) => { setData(d); if (!(d.items || []).length && pg > 1) setPg(pg - 1); }).catch(() => undefined); api.vulnRuleStats().then(setStats).catch(() => undefined); };
+  useEffect(refresh, [filters.source, filters.severity, filters.enabled, filters.supported, filters.q, pg, pSize]);
   useEffect(() => { api.getRuleSettings().then(setSettings).catch(() => undefined); }, []);
   useEffect(() => { if (dirInputRef.current) { dirInputRef.current.setAttribute('webkitdirectory', ''); dirInputRef.current.setAttribute('directory', ''); } }, []);
   const refreshWatcher = () => api.getWatcher().then(setWatcher).catch(() => undefined);
@@ -1121,7 +1195,7 @@ function VulnRules() { const [data, setData] = useState<any>({ items: [], total:
     <Card><Table cols={['id', 'source', 'rule_id', 'name', 'severity', 'tags', 'supported', 'enabled']} rows={data.items || []}
       actions={(r: any) => (<span><button onClick={() => toggle(r.id, !r.enabled)}>{r.enabled ? '停用' : '启用'}</button>
         <button onClick={() => runTest(r.id)}>测试</button><button onClick={() => showDetail(r.id)}>YAML</button><button onClick={() => del(r.id)}>删除</button></span>)} />
-      <Pager total={data.total || 0} page={pg} setPage={setPg} /></Card>
+      <Pager total={data.total || 0} page={pg} setPage={setPg} size={pSize} setSize={setPSize} /></Card>
     {detail && (<div className="modal" onClick={() => setDetail(null)}><div className="modal-body" onClick={(e) => e.stopPropagation()}>
       <div className="modal-head"><h3>{detail.rule_id}</h3><button onClick={() => setDetail(null)}>关闭</button></div><pre className="logs">{detail.raw}</pre></div></div>)}</div>); }
 

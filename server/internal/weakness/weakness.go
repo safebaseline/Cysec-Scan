@@ -16,8 +16,8 @@ import (
 // Settings 弱点检测配置（界面可编辑）
 type Settings struct {
 	Enabled            bool     `json:"enabled"`              // 扫描时执行弱点检测
-	MaxPages           int      `json:"max_pages"`            // 每站点最大爬取页面数（同站内链 BFS 全站爬取）
-	MaxLinks           int      `json:"max_links"`            // 每站点最多检查的链接数（含内链外链）
+	MaxPages           int      `json:"max_pages"`            // 每站点最大爬取页面数（同站内链 BFS 全站爬取；0=无上限，默认 0）
+	MaxLinks           int      `json:"max_links"`            // 每站点最多检查的链接数（含内链外链；0=无上限，默认 0）
 	DarkVerifyDisabled bool     `json:"dark_verify_disabled"` // 关闭暗链目标内容核验（隐藏外链不请求目标页直接报，旧行为）
 	DarkKeywords       []string `json:"dark_keywords"`        // 暗链关键词（锚文本/域名/目标页内容命中 → 暗链）
 	SensitiveWords     []string `json:"sensitive_words"`      // 页面敏感字词库
@@ -36,11 +36,23 @@ func DefaultSettings() Settings {
 	}
 	return Settings{
 		Enabled:           true,
-		MaxPages:          50,
-		MaxLinks:          50,
+		MaxPages:          0, // 无上限
+		MaxLinks:          0, // 无上限
 		DarkKeywords:      append([]string{}, words...),
 		SensitiveWords:    append([]string{}, words...),
 		BrokenIgnoreHosts: []string{"beian.miit.gov.cn", "beian.gov.cn"}, // 备案站 WAF 拦自动化请求，探测必"不可达"
+	}
+}
+
+// NormalizeLimits 归一爬取页面/检查链接限额：负值归一为 0（无上限）。
+// 0 表示不限（默认）；正数表示上限，无强制截断（界面可自由输入大值）。
+// 引擎读取与设置保存都过此口径，防止负值参与比较造成行为偏差。
+func (s *Settings) NormalizeLimits() {
+	if s.MaxPages < 0 {
+		s.MaxPages = 0
+	}
+	if s.MaxLinks < 0 {
+		s.MaxLinks = 0
 	}
 }
 
@@ -328,7 +340,7 @@ type BrokenStats struct {
 	Broken     int // 明确 HTTP >=400 失效
 }
 
-// CheckBroken 坏链检测：并发探测每条链接（上限 st.MaxLinks 条）。
+// CheckBroken 坏链检测：并发探测每条链接（上限 st.MaxLinks 条，0=无上限）。
 // 误报控制：① 命中 st.BrokenIgnoreHosts 的域名跳过（备案站等 WAF 域名探测必"不可达"）；
 // ② 网络层失败（超时/拒绝/被拦）≠ 失效——延迟重试一次，仍失败不报；
 // ③ DNS 域名不存在为明确死链，报"域名无法解析"；
@@ -341,11 +353,7 @@ func CheckBroken(links []Link, st Settings, fetch func(url string) (code int, er
 	sem := make(chan struct{}, 5)
 	for _, l := range links {
 		mu.Lock()
-		if st.MaxLinks < 1 { // 限额由引擎归一（默认 50），此处仅防误配 0/负值死循环
-			mu.Unlock()
-			break
-		}
-		if stats.Checked >= st.MaxLinks {
+		if st.MaxLinks > 0 && stats.Checked >= st.MaxLinks { // 0=无上限
 			mu.Unlock()
 			break
 		}

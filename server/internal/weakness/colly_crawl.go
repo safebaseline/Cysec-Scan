@@ -19,8 +19,12 @@ type Page struct {
 	Code    int    // HTTP 状态码（2xx/3xx 视为"已验证可达"，引擎据此跳过坏链探测；404 页不算）
 	Links   []Link // 页面内全部超链接（含外链；坏链/暗链检测输入）
 	Text    string // 摘除 script/style 后的正文（敏感字检测输入）
+	Body    string // 原始响应体（编码归一后；敏感信息检测输入——页面注释/内联脚本中的凭据在正文中不可见）
 	SPAHint bool   // 页面无 <a href> 但引用了 JS 脚本——疑似纯前端渲染站点，静态爬取看不到其真实页面
 }
+
+// maxPageBody 单页原始响应体保留上限（与 WIH 匹配内容上限 2MB 同口径，防超大页面拖垮内存）
+const maxPageBody = 2 << 20
 
 // CrawlPage 基于 colly 的单页抓取：拉取一页并提取标题、全部超链接与正文文本。
 // 传输由调用方注入（引擎传代理感知 client 与全局 UA 头）；Link 携带隐藏检测、锚文本与引用位置
@@ -45,6 +49,7 @@ func CrawlPage(pageURL string, hc *http.Client, headers map[string]string) Page 
 		p.Code = r.StatusCode
 		// 字符集归一：GBK/GB18030 中文站点直接按 UTF-8 解析会乱码入库（与 restrictedDoer 同口径）
 		body := charset.Normalize(r.Body, contentTypeOf(r))
+		p.Body = truncate(string(body), maxPageBody)
 		doc, err := goquery.NewDocumentFromReader(strings.NewReader(string(body)))
 		if err != nil {
 			return
@@ -89,19 +94,16 @@ func CrawlPage(pageURL string, hc *http.Client, headers map[string]string) Page 
 
 // CrawlSite 全站爬取：从站点入口沿同站内链 BFS 逐页抓取，覆盖站点全部可达页面。
 // 仅跟随与入口同 host 的页面型链接（图片/样式/脚本等资源扩展名与外链不进队列），
-// URL 按去锚点/去尾斜杠归一后去重；maxPages 限制抓取页数（<=0 取 50），
+// URL 按去锚点/去尾斜杠归一后去重；maxPages 限制抓取页数（0=无上限，默认由设置传入），
 // stop 返回 true 时立即终止（任务取消）。抓取失败的页面跳过（其链接不入队）。
 func CrawlSite(entryURL string, hc *http.Client, headers map[string]string, maxPages int, stop func() bool) []Page {
-	if maxPages <= 0 {
-		maxPages = 50
-	}
 	if hc == nil {
 		hc = directClient()
 	}
 	visited := map[string]bool{PageKey(entryURL): true}
 	queue := []string{entryURL}
 	pages := []Page{}
-	for len(queue) > 0 && len(pages) < maxPages {
+	for len(queue) > 0 && (maxPages <= 0 || len(pages) < maxPages) {
 		if stop != nil && stop() {
 			break
 		}
