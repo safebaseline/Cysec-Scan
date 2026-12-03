@@ -8,10 +8,6 @@
 
 单一 Go 二进制交付（前端嵌入），SQLite 存储，开箱即用。
 
-<img width="2400" height="3200" alt="BigmodelPoster" src="https://github.com/user-attachments/assets/e8384c7a-6224-4fe1-9122-ef6f7581b739" />
-![Uploading BigmodelPoster.png…]()
-
-
 > **本平台仅用于已授权资产的安全管理与检测。** 所有扫描能力默认采用低风险、非破坏性检测策略。
 
 ## 核心链路
