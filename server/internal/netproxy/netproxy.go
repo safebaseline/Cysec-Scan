@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"cysec/internal/model"
+
 	"golang.org/x/net/proxy"
 )
 
@@ -228,7 +230,7 @@ func NewTransport() *http.Transport {
 			dialer, err := proxy.SOCKS5("tcp", addrOf(p), authOf(p), proxy.Direct)
 			if err == nil {
 				if cd, ok := dialer.(proxy.ContextDialer); ok {
-					tr.DialContext = cd.DialContext
+					tr.DialContext = bypassLoopbackDial(cd.DialContext)
 				}
 			}
 		} else {
@@ -236,10 +238,44 @@ func NewTransport() *http.Transport {
 			if p.Username != "" || p.Password != "" {
 				u.User = url.UserPassword(p.Username, p.Password)
 			}
-			tr.Proxy = http.ProxyURL(u)
+			proxyURL := http.ProxyURL(u)
+			tr.Proxy = func(req *http.Request) (*url.URL, error) {
+				if isLoopbackHost(req.URL.Host) {
+					return nil, nil // 本机目标直连
+				}
+				return proxyURL(req)
+			}
 		}
 	}
 	return tr
+}
+
+// bypassLoopbackDial 环回目标不走代理：代理节点无法回连扫描机本机
+//（127.0.0.1/::1/localhost 目标经远端代理必然失败），本机目标直连。
+// 与坏链双通道、测绘直连同一原则——只影响环回目标，其余流量照走代理。
+func bypassLoopbackDial(next func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if isLoopbackHost(addr) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		}
+		return next(ctx, network, addr)
+	}
+}
+
+// isLoopbackHost 地址（host 或 host:port）是否为环回目标
+func isLoopbackHost(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 // NewDirectTransport 直连 Transport：忽略全局代理配置（用于空间测绘等不应走代理的出站）
@@ -451,9 +487,10 @@ func StartHealthWatch(loadInterval func() int, apply func(enable bool)) {
 // DescribeHealth 守护状态摘要（设置页展示）
 func DescribeHealth() map[string]any {
 	last, at := HealthState()
+	// 展示口径统一为中国时区（服务系统时区可能为任意值，曾致守护时间显示为 EST 时区时刻）
 	return map[string]any{
 		"active": HealthActive(), "last": last,
-		"last_at": at.Format("2006-01-02 15:04:05"),
+		"last_at": at.In(model.LocalZone()).Format("2006-01-02 15:04:05"),
 	}
 }
 

@@ -22,11 +22,10 @@ func init() {
 	plugins.RegisterResolver(&goResolver{})
 	plugins.RegisterMapper(&localMapper{})
 	plugins.RegisterFingerprinter(&ruleFingerprinter{})
-	// 漏洞检测链 = 漏洞规则库（nuclei/xray/afrog PoC）+ 敏感路径检测。
+	// 漏洞检测链 = 漏洞规则库（nuclei/xray/afrog PoC）。
 	// WIH 敏感信息检测归属弱点管理：随 runWeaknessScan 全站爬取执行
-	// （覆盖每个爬取页面与全站发现的每个 JS 文件），不再作为独立 RiskScanner 注册。
-	// 内置的 HTTP 安全头 / SSL/TLS / 组件版本检测已按需求移除，不再注册。
-	plugins.RegisterRiskScanner(&leakRiskScanner{})
+	// （覆盖每个爬取页面与全站发现的每个 JS 文件），不作为独立 RiskScanner 注册。
+	// 内置的 HTTP 安全头 / SSL/TLS / 组件版本检测与敏感路径检测（leak-risk）已按需求移除，不再注册。
 }
 
 // ---------- 存活探测（TCP Ping，避免依赖原始套接字权限） ----------
@@ -49,6 +48,22 @@ func (p *tcpProber) Probe(ip string, timeoutSec int) plugins.ProbeResult {
 
 // ---------- 端口扫描（TCP connect 扫描） ----------
 
+// portScanConcurrency 端口扫描单 IP 并发（每 IP 同时探测的端口数）。
+// 全局突发 ≈ 任务并发数(IP) × 本值：默认 256 为均衡值；内网/可信环境可调 512-1024
+// 加速全端口扫描，脆弱外网目标建议 64-128 防触发防护策略。经 SetPortScanConcurrency 配置。
+var portScanConcurrency = 256
+
+// SetPortScanConcurrency 设置端口扫描单 IP 并发（<=0 取默认 256，上限 4096）
+func SetPortScanConcurrency(n int) {
+	if n <= 0 {
+		n = 256
+	}
+	if n > 4096 {
+		n = 4096
+	}
+	portScanConcurrency = n
+}
+
 type connectScanner struct{}
 
 func (s *connectScanner) Name() string { return "connect-scanner" }
@@ -56,7 +71,7 @@ func (s *connectScanner) Name() string { return "connect-scanner" }
 func (s *connectScanner) Scan(ip string, ports []int, timeoutSec int) []plugins.PortResult {
 	type item struct{ open bool }
 	out := make([]item, len(ports))
-	sem := make(chan struct{}, 256)
+	sem := make(chan struct{}, portScanConcurrency)
 	var wg sync.WaitGroup
 	for i, port := range ports {
 		wg.Add(1)

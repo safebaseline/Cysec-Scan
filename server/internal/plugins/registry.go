@@ -39,6 +39,7 @@ type WebResult struct {
 	ContentType string
 	RespSize    int64
 	Certificate string
+	CertSANs    []string // TLS 证书 SAN 域名（证书关联发现：同证书承载的域名是资产关联线索）
 	Headers     map[string]string
 }
 

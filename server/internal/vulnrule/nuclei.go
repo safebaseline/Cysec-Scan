@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 
 	"cysec/internal/netproxy"
@@ -18,6 +20,8 @@ import (
 	nucleilib "github.com/projectdiscovery/nuclei/v3/lib"
 	nucleiCfg "github.com/projectdiscovery/nuclei/v3/pkg/catalog/config"
 	"github.com/projectdiscovery/nuclei/v3/pkg/output"
+	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/gologger/levels"
 )
 
 // disableUpdateOnce 进程级关闭 nuclei 内置的版本检查与模板自动更新
@@ -53,7 +57,9 @@ func NucleiTemplateRoot() string { return nucleiTemplateRoot }
 
 // RunNucleiBatch 用官方 nuclei 引擎对一批目标执行指定的 nuclei 模板（按模板 ID 过滤）。
 // 出站遵循全局代理配置；超时按任务参数；附带全局出站请求头（含 UA）；ctx 取消即中止扫描。
-func RunNucleiBatch(ctx context.Context, targets, templateIDs []string, timeoutSec int) ([]NucleiFinding, error) {
+// onLog 非 nil 时引擎内部日志（warning 及以上：扫描启动/错误/目标失败等）实时转发给调用方
+//（任务日志实时显示引擎执行状态）；nil 时引擎日志静默。
+func RunNucleiBatch(ctx context.Context, targets, templateIDs []string, timeoutSec int, onLog func(msg string)) ([]NucleiFinding, error) {
 	if len(targets) == 0 || len(templateIDs) == 0 || nucleiTemplateRoot == "" {
 		return nil, nil
 	}
@@ -78,7 +84,6 @@ func RunNucleiBatch(ctx context.Context, targets, templateIDs []string, timeoutS
 			HeadlessHostConcurrency: 5, HeadlessTemplateConcurrency: 5, JavascriptTemplateConcurrency: 10,
 			ProbeConcurrency: 25,
 		}),
-		nucleilib.WithVerbosity(verbosity()),
 		// 模板由平台自身的模板源管理，禁用引擎内置的模板自动升级/下载（避免初始化时外联 GitHub 超时）
 		nucleilib.WithTemplateUpdateCallback(true, nil),
 		nucleilib.WithResultCallback(func(event *output.ResultEvent) {
@@ -123,6 +128,23 @@ func RunNucleiBatch(ctx context.Context, targets, templateIDs []string, timeoutS
 	if len(hdrs) > 0 {
 		opts = append(opts, nucleilib.WithHeaders(hdrs))
 	}
+	// 引擎内部日志：每次引擎实例独立 logger，多 worker 并行互不干扰。
+	// ⚠ 必须无条件 WithLogger：SDK DefaultOptions 的 Logger 是零值 gologger（nil writer），
+	// 不注入时「全局代理连通」路径 loadProxyServers 会调 options.Logger.Verbose() →
+	// nil 解引用导致整个进程 panic（代理异常切直连期间不触发，属潜伏崩溃）
+	lg := &gologger.Logger{}
+	if onLog != nil {
+		// 自定义 writer（info 及以上，含 verbose 引擎输出——逐目标/逐模板执行细节）
+		// 实时交给调用方（任务日志展示）；调用方自行限流防刷屏
+		lg.SetWriter(&forwardWriter{fn: onLog})
+		lg.SetMaxLevel(levels.LevelInfo)
+		opts = append(opts, nucleilib.WithVerbosity(verbosity(true)))
+	} else {
+		lg.SetWriter(discardWriter{}) // 静默丢弃：引擎日志不出
+		lg.SetMaxLevel(levels.LevelSilent)
+		opts = append(opts, nucleilib.WithVerbosity(verbosity(false)))
+	}
+	opts = append(opts, nucleilib.WithLogger(lg))
 
 	ne, err := nucleilib.NewNucleiEngine(opts...)
 	if err != nil {
@@ -136,10 +158,40 @@ func RunNucleiBatch(ctx context.Context, targets, templateIDs []string, timeoutS
 	return findings, nil
 }
 
-// verbosity 输出级别：默认静默；NUCLEI_DEBUG=1 时输出调试（请求/响应报文）
-func verbosity() nucleilib.VerbosityOptions {
+// discardWriter 静默 writer：无日志回调时注入引擎，避免零值 Logger 的 nil writer
+// 在代理连通路径（loadProxyServers→Logger.Verbose()）触发进程级 panic
+type discardWriter struct{}
+
+func (discardWriter) Write(_ []byte, _ levels.Level) {}
+
+// forwardWriter gologger writer 桥：引擎内部日志（info+，verbose 引擎输出）转发给回调。
+// 清洗 ANSI 颜色码、多行拆分、空行丢弃
+type forwardWriter struct {
+	fn func(msg string)
+}
+
+var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+
+func (w *forwardWriter) Write(data []byte, level levels.Level) {
+	if w == nil || w.fn == nil {
+		return
+	}
+	clean := ansiRe.ReplaceAllString(strings.TrimSpace(string(data)), "")
+	for _, line := range strings.Split(clean, "\n") {
+		if line = strings.TrimRight(line, "\r"); strings.TrimSpace(line) != "" {
+			w.fn(line)
+		}
+	}
+}
+
+// verbosity 输出级别：带日志回调的批次启用 verbose（引擎逐目标/逐模板执行细节）；
+// NUCLEI_DEBUG=1 时输出调试（请求/响应报文）；否则静默
+func verbosity(verbose bool) nucleilib.VerbosityOptions {
 	if os.Getenv("NUCLEI_DEBUG") == "1" {
 		return nucleilib.VerbosityOptions{Verbose: true, Debug: true, DebugRequest: true, DebugResponse: true}
+	}
+	if verbose {
+		return nucleilib.VerbosityOptions{Verbose: true}
 	}
 	return nucleilib.VerbosityOptions{Silent: true}
 }

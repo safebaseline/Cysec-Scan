@@ -73,7 +73,7 @@ func TestInsertConsoleLogsTypedAndMigrate(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	defer s.Close()
-	// 批量入库的行必须带 action='console'（回归：曾写空串导致 Console 页签查 0 条且混入操作日志）
+	// 批量入库的行必须落 Console 专属表（回归：曾写空串 action 导致 Console 页签查 0 条且混入操作日志）
 	s.InsertConsoleLogs([]string{"line-1", "line-2"})
 	_, total, err := s.SystemLogsPaged("", "console", 10, 0)
 	if err != nil {
@@ -86,11 +86,31 @@ func TestInsertConsoleLogsTypedAndMigrate(t *testing.T) {
 	if opTotal != 0 {
 		t.Fatalf("console rows must not leak into op tab: %d", opTotal)
 	}
-	// 历史空 action 行迁移归位
-	s.Exec(`INSERT INTO system_logs(username,action,object,client_ip,result,created_at) VALUES('','','','','legacy','2006-01-02 15:04:05')`)
-	s.MigrateOrphanConsoleLogs()
+	// 旧单表迁移：console 行与全空孤儿行归入 console_logs，审计行归入 audit_logs，旧表删除
+	s.Exec(`CREATE TABLE system_logs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		username TEXT NOT NULL,
+		action TEXT NOT NULL,
+		object TEXT DEFAULT '',
+		client_ip TEXT DEFAULT '',
+		result TEXT DEFAULT '',
+		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`)
+	s.Exec(`INSERT INTO system_logs(username,action,object,client_ip,result,created_at) VALUES
+		('','console','','','legacy-console','2006-01-02 15:04:05'),
+		('','','','','legacy-orphan','2006-01-02 15:04:06'),
+		('admin','op','','','legacy-op','2006-01-02 15:04:07')`)
+	s.MigrateLogSplit()
+	if s.TableExists("system_logs") {
+		t.Fatal("旧单表应已删除")
+	}
 	_, total2, _ := s.SystemLogsPaged("", "console", 10, 0)
-	if total2 != 3 {
-		t.Fatalf("after migrate console rows=%d want 3", total2)
+	// 迁移前已有 2 条 + 迁移归入 2 条（legacy-console + legacy-orphan）= 4
+	if total2 != 4 {
+		t.Fatalf("after migrate console rows=%d want 4", total2)
+	}
+	_, opTotal2, _ := s.SystemLogsPaged("", "op", 10, 0)
+	if opTotal2 != 1 {
+		t.Fatalf("legacy op row should land in audit_logs: %d", opTotal2)
 	}
 }

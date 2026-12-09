@@ -28,6 +28,17 @@ func newDoer(timeoutSec int, _ string) plugins.HTTPDoer {
 	return builtin.NewDoer(timeoutSec)
 }
 
+// newDoerLimit 指定响应体读取上限的受限客户端（limit<=0 按默认 256KB；
+// WIH 的 JS 拉取用 2MB，与页面正文/WIH 匹配上限同口径）
+func newDoerLimit(timeoutSec int, limit int64) plugins.HTTPDoer {
+	return builtin.NewDoerLimit(timeoutSec, limit)
+}
+
+// newDirectDoer 直连受限客户端（不走全局代理）
+func newDirectDoer(timeoutSec int) plugins.HTTPDoer {
+	return builtin.NewDirectDoer(timeoutSec)
+}
+
 var (
 	linkRe  = regexp.MustCompile(`(?i)href\s*=\s*["']([^"']+)["']|src\s*=\s*["']([^"']+)["']`)
 	jsAPIRe = regexp.MustCompile(`(?i)["'](/api/[A-Za-z0-9_\-./\?=%&]+)["']`)

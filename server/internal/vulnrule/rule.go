@@ -72,6 +72,7 @@ type ImportResult struct {
 	Imported     int      `json:"imported"`    // 新增
 	Updated      int      `json:"updated"`     // 更新
 	Unsupported  int      `json:"unsupported"` // 解析成功但引擎暂不可执行
+	SkippedSrc   int      `json:"skipped_src"` // 非 nuclei 源规则拒收（自研执行器已移除，xray/afrog 不再收录）
 	Failed       int      `json:"failed"`
 	Errors       []string `json:"errors"`
 }

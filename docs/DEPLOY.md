@@ -22,7 +22,38 @@ cd .. && ./dist/cysec -config configs/config.yaml
 
 > 若构建环境访问 `proxy.golang.org` 超时，使用镜像：`GOPROXY=https://goproxy.cn,direct`
 
-## 二、Docker 部署（可选）
+## 二、一键远程部署（远程 Linux 测试机）
+
+前置：本机 Python 3.8+ 且已 `pip install paramiko`；目标机可 SSH、账号有 sudo、已安装 Docker。
+
+```bash
+make deploy-test                                        # 构建并部署到默认测试机 192.168.31.200 (whoami)
+make deploy-test DEPLOY_HOST=x.x.x.x DEPLOY_USER=root   # 指定其他目标机
+CYSEC_DEPLOY_PW=xxx make deploy-test                    # 密码走环境变量，未设置时交互输入
+```
+
+脚本 `deploy/deploy_remote.py` 自动完成：目标机 Docker 部署 MySQL 8.4（Docker Hub 不可达时自动切换国内镜像源）→ 上传二进制/配置到 `/opt/cysec`（SHA-256 校验，无变化自动跳过上传）→ 安装 systemd **用户级**服务并启用 linger（开机自启、崩溃自动重启）→ 端到端验证（应用日志 / Web / 登录 API / 自动建表）。幂等可重复执行：首次为全新部署，之后重复运行为增量更新（无变化不重启服务）。
+
+数据库默认 MySQL（`deploy/docker-compose.mysql.yml` 同款参数）；`python deploy/deploy_remote.py --db sqlite` 可改用 SQLite。常用参数：`--app-dir`（默认 /opt/cysec）、`--app-port`（默认 8080）、`--mirror`（自定义镜像源，可多次）、`--strict-hostkey`（严格校验主机指纹）、`--skip-verify`。注意：在 Git Bash 下给 `--app-dir` 等传以 `/` 开头的路径需加 `MSYS_NO_PATHCONV=1`。
+
+## 三、本地一键运行（SQLite / MySQL 双模式）
+
+前置：Git Bash（Windows）或 Linux；本机构建需 Go ≥ 1.24（已有 dist 产物则免）；MySQL 模式需本机 Docker。
+
+```bash
+make local-run                     # SQLite 模式：零依赖，前台运行（Ctrl+C 停止）
+make local-run DETACH=--detach     # 后台运行（PID/日志写入 local-run/）
+make local-mysql                   # MySQL 模式：本机 Docker 起 mysql:8.4 → 等健康 → 运行
+make local-stop                    # 停止本地应用（make local-stop 不停库）
+bash deploy/local.sh stop-mysql    # 停止 MySQL 容器（数据卷保留）
+bash deploy/local.sh status        # 查看应用/容器状态
+```
+
+常用环境变量：`PORT`（默认 8080）、`RUN_DIR`（默认 `<仓库>/local-run/`，含 config.yaml、data/、logs/）、`MYSQL_PORT/MYSQL_CONTAINER/MYSQL_USER/MYSQL_PASSWORD/MYSQL_DATABASE/MYSQL_ROOT_PASSWORD`、`SKIP_BUILD=1`。示例：`PORT=18080 make local-mysql DETACH=--detach`。
+
+首次启动自动初始化（生成配置、建表、创建默认管理员 admin/admin123）；SQLite 数据落在 `local-run/data/cysec.db`，MySQL 数据在 Docker 卷 `cysec-mysql-local-data`，重复执行不丢数据。
+
+## 四、Docker 部署（可选）
 
 ```bash
 cd deploy
@@ -32,7 +63,7 @@ docker compose logs -f
 
 数据卷 `cysec-data` 持久化 SQLite 数据库；配置通过 `configs/config.yaml` 挂载。
 
-## 三、配置说明（configs/config.yaml）
+## 五、配置说明（configs/config.yaml）
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
@@ -71,7 +102,7 @@ proxy:
 并配置密钥后，标准/深度扫描任务会在端口扫描前自动调用该引擎扩展资产，单个引擎失败仅记录告警不影响任务。
 各引擎调用消耗账户额度，请按需设置 `size`（单次查询条数，上限 1000）。
 
-## 四、环境变量 / Go 代理
+## 六、环境变量 / Go 代理
 
 若构建环境访问 `proxy.golang.org` 超时，可使用镜像：
 
@@ -79,14 +110,14 @@ proxy:
 GOPROXY=https://goproxy.cn,direct go build ./cmd/cysec
 ```
 
-## 五、安全建议
+## 七、安全建议
 
 1. 首次登录后修改默认管理员密码（更新配置中的 bootstrap 值不影响已建用户，需直接删除数据库或用 SQL 更新）。
 2. 平台仅对任务中声明的授权目标发起探测；请确保目标在授权范围内。
 3. 建议将服务置于反向代理（TLS）之后对外提供。
 4. 定期备份 `data/cysec.db`。
 
-## 六、验收自检清单（对应需求文档 第四十一节）
+## 八、验收自检清单（对应需求文档 第四十一节）
 
 1. ✅ 创建项目并导入授权 IP / 域名 / URL
 2. ✅ IP 进入空间测绘流程（端口→服务→URL 扩展）

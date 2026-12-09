@@ -29,8 +29,8 @@ type collector struct {
 
 // Start 安装全局 log 输出镜像并启动批量入库循环（进程生命周期常驻）。
 // 在 main 中尽早调用——之后的全部 log.Printf 均被记录。
+// 历史空 action 孤儿行的归位已由 store.migrateLogSplit 在启动迁移中完成。
 func Start(st *store.Store) {
-	st.MigrateOrphanConsoleLogs() // 历史空 action 行归位 console（批量入库早期版本缺陷）
 	c := &collector{store: st}
 	log.SetOutput(io.MultiWriter(os.Stderr, c))
 	go c.loop()

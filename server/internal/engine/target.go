@@ -17,14 +17,18 @@ const (
 	TargetURL    = "url"
 )
 
-// ParseTargets 解析目标文本（换行/逗号分隔），支持 IP、CIDR、IP 段、域名、URL。
+// ParseTargets 解析目标文本（换行/逗号分隔），支持 IP、CIDR、IP 段、域名、URL、公司名称。
+// 公司名称（非域名形态：含中文或无点分隔/非合法域名字符）返回到 orgs，
+// 由引擎经空间测绘组织维度（FOFA org= 等）查询其互联网资产。
 // 所有扫描严格限定在这些授权目标解析出的范围内（需求文档 三十五节）。
-func ParseTargets(text, targetType string, maxTargets int) ([]string, []string, []string, error) {
+func ParseTargets(text, targetType string, maxTargets int) ([]string, []string, []string, []string, error) {
 	ips := []string{}
 	domains := []string{}
 	urls := []string{}
+	orgs := []string{}
+// split by line/comma/semicolon/tab (NOT space): target input may contain company names with spaces
 	count := 0
-	for _, line := range strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == ',' || r == ' ' || r == '\t' || r == ';' }) {
+	for _, line := range strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == '\r' || r == ',' || r == ';' || r == '\t' }) {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -46,11 +50,11 @@ func ParseTargets(text, targetType string, maxTargets int) ([]string, []string, 
 		case strings.Contains(line, "/"): // CIDR
 			ip, ipnet, err := net.ParseCIDR(line)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("无效 CIDR: %s", line)
+				return nil, nil, nil, nil, fmt.Errorf("无效 CIDR: %s", line)
 			}
 			expand := expandCIDR(ip, ipnet, maxTargets-count)
 			if len(expand) == 0 {
-				return nil, nil, nil, fmt.Errorf("CIDR 范围过大: %s", line)
+				return nil, nil, nil, nil, fmt.Errorf("CIDR 范围过大: %s", line)
 			}
 			for _, e := range expand {
 				ips = appendIfNew(ips, e)
@@ -77,9 +81,12 @@ func ParseTargets(text, targetType string, maxTargets int) ([]string, []string, 
 		case net.ParseIP(line) != nil: // 单 IP
 			ips = appendIfNew(ips, line)
 			count++
-		default: // 域名
+		default: // 域名 / 公司名称
 			if isDomainLike(line) {
 				domains = appendIfNew(domains, line)
+				count++
+			} else if isOrganizationName(line) {
+				orgs = appendIfNew(orgs, line)
 				count++
 			}
 		}
@@ -88,7 +95,28 @@ func ParseTargets(text, targetType string, maxTargets int) ([]string, []string, 
 		}
 	}
 	_ = targetType
-	return ips, domains, urls, nil
+	return ips, domains, urls, orgs, nil
+}
+
+// isOrganizationName 公司名称判定：非域名形态且像组织名——
+// 含中文/全角字符（中文公司名），或含空格/&/·等公司名常见成分但不是域名/URL/IP/CIDR 的 ASCII 串
+//（如 "Alibaba Cloud"、"AT&T"；纯单词如 "example" 无点既不是域名也判定为公司名候选）
+func isOrganizationName(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if r >= 0x2E80 { // CJK 及全角区
+			return true
+		}
+	}
+	// ASCII：含空格或 &/· 视为公司名（域名不允许这些字符）
+	if strings.ContainsAny(s, " &·+()（）") {
+		return true
+	}
+	// 无点的纯单词（如 "Tencent"）：域名解析要求有点，按公司名候选处理
+	return !strings.Contains(s, ".")
 }
 
 func isDomainLike(s string) bool {

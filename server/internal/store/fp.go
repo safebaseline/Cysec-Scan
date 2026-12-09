@@ -68,8 +68,9 @@ func FPServerIgnored(entries []string, server string) bool {
 
 // CleanupFPServers 按服务器类型过滤清理项目内已入库的 Web 资产
 // （含其 URL 与指纹，级联口径与 CleanupFPAssets 的 Web 分支一致）。返回删除数。
+// 注意 cleanupWebsByMatch 的谓词参数顺序为 (server, tech)。
 func (s *Store) CleanupFPServers(projectID int64, entries []string) (webs int64, err error) {
-	return s.cleanupWebsByMatch(projectID, func(_, srv string) bool {
+	return s.cleanupWebsByMatch(projectID, func(srv, _ string) bool {
 		return FPServerIgnored(entries, srv)
 	})
 }
@@ -96,7 +97,7 @@ func (s *Store) SetFPTechs(projectID int64, items []string) error {
 func fpTechKey(projectID int64) string { return "fp_techs:" + strconv.FormatInt(projectID, 10) }
 
 // FPTechIgnored 判定 Web 的技术栈（逗号分隔指纹名）是否命中过滤类型
-// （大小写不敏感子串：条目 "Nginx" 命中 "Nginx,jQuery"；技术栈为空不命中）
+//（大小写不敏感子串：条目 "Nginx" 命中 "Nginx,jQuery"；技术栈为空不命中）
 func FPTechIgnored(entries []string, tech string) bool {
 	if len(entries) == 0 || strings.TrimSpace(tech) == "" {
 		return false
@@ -120,11 +121,11 @@ func (s *Store) CleanupFPTechs(projectID int64, entries []string) (webs int64, e
 
 // cleanupWebsByMatch 按 (server, tech) 谓词清理项目内 Web 资产（级联 URL 与指纹，与服务器/技术栈过滤共用）
 func (s *Store) cleanupWebsByMatch(projectID int64, match func(server, tech string) bool) (webs int64, err error) {
-	rows, qerr := s.db.Query(`SELECT id, url, server, coalesce(tech,'') FROM asset_web WHERE project_id=?`, projectID)
+	rows, qerr := s.queryDB(`SELECT id, url, server, coalesce(tech,'') FROM asset_web WHERE project_id=?`, projectID)
 	if qerr != nil {
 		return 0, qerr
 	}
-	ids := []any{}
+	ids := []int64{}
 	urlVals := []string{}
 	for rows.Next() {
 		var id int64
@@ -136,19 +137,53 @@ func (s *Store) cleanupWebsByMatch(projectID int64, match func(server, tech stri
 	}
 	rows.Close()
 	for _, u := range urlVals {
-		s.db.Exec(`DELETE FROM asset_fingerprints WHERE project_id=? AND web_url=?`, projectID, u)
+		s.execDB(`DELETE FROM asset_fingerprints WHERE project_id=? AND web_url=?`, projectID, u)
 	}
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	args := make([]any, 0, len(ids)+1)
-	args = append(args, projectID)
-	args = append(args, ids...)
-	s.db.Exec(`DELETE FROM asset_urls WHERE project_id=? AND web_id IN (`+phN(len(ids))+`)`, args...)
-	if _, derr := s.db.Exec(`DELETE FROM asset_web WHERE id IN (`+phN(len(ids))+`)`, ids...); derr == nil {
-		webs = int64(len(ids))
+	// 分批删除：IN 子句占位符超出 SQLite 变量上限会整批失败（曾致 1400+ 条存量清理静默无效）
+	for _, chunk := range chunkInt64(ids, sqlVarChunk) {
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, projectID)
+		args = append(args, chunkToAny(chunk)...)
+		if _, err := s.execDB(`DELETE FROM asset_urls WHERE project_id=? AND web_id IN (`+phN(len(chunk))+`)`, args...); err != nil {
+			return webs, err
+		}
+	}
+	for _, chunk := range chunkInt64(ids, sqlVarChunk) {
+		res, err := s.execDB(`DELETE FROM asset_web WHERE id IN (`+phN(len(chunk))+`)`, chunkToAny(chunk)...)
+		if err != nil {
+			return webs, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			webs += n
+		}
 	}
 	return webs, nil
+}
+
+// sqlVarChunk 单批 SQL 变量数（保守取 500，低于 SQLite 默认变量上限）
+const sqlVarChunk = 500
+
+func chunkInt64(ids []int64, size int) [][]int64 {
+	out := [][]int64{}
+	for i := 0; i < len(ids); i += size {
+		end := i + size
+		if end > len(ids) {
+			end = len(ids)
+		}
+		out = append(out, ids[i:end])
+	}
+	return out
+}
+
+func chunkToAny(ids []int64) []any {
+	out := make([]any, len(ids))
+	for i, v := range ids {
+		out[i] = v
+	}
+	return out
 }
 
 // FPAssetIgnored 判定资产是否命中误报配置（kind: ip/domain/web/url）
@@ -212,10 +247,11 @@ func hostOfVal(v string) string {
 
 // CleanupFPAssets 按误报配置清理项目内已入库的匹配资产：
 // IP（含其端口）、域名、Web（含其 URL 与指纹）、独立 URL。返回各类删除数。
+// 各类删除均分批执行（IN 占位符超出 SQLite 变量上限会整批静默失败）。
 func (s *Store) CleanupFPAssets(projectID int64, entries []string) (ips, domains, webs, urls int64, err error) {
 	// IP（含 CIDR 命中）→ 级联其端口
-	if rows, qerr := s.db.Query(`SELECT id, ip FROM asset_ips WHERE project_id=?`, projectID); qerr == nil {
-		ids := []any{}
+	if rows, qerr := s.queryDB(`SELECT id, ip FROM asset_ips WHERE project_id=?`, projectID); qerr == nil {
+		ids := []int64{}
 		ipVals := []string{}
 		for rows.Next() {
 			var id int64
@@ -227,17 +263,17 @@ func (s *Store) CleanupFPAssets(projectID int64, entries []string) (ips, domains
 		}
 		rows.Close()
 		for _, ip := range ipVals {
-			s.db.Exec(`DELETE FROM asset_ports WHERE project_id=? AND ip=?`, projectID, ip)
+			s.execDB(`DELETE FROM asset_ports WHERE project_id=? AND ip=?`, projectID, ip)
 		}
-		if len(ids) > 0 {
-			if _, derr := s.db.Exec(`DELETE FROM asset_ips WHERE id IN (`+phN(len(ids))+`)`, ids...); derr == nil {
-				ips = int64(len(ids))
-			}
+		if n, derr := s.deleteBatch(`DELETE FROM asset_ips WHERE id IN (`, ids); derr != nil {
+			return ips, domains, webs, urls, derr
+		} else {
+			ips = n
 		}
 	}
 	// 域名（后缀匹配）
-	if rows, qerr := s.db.Query(`SELECT id, domain FROM asset_domains WHERE project_id=?`, projectID); qerr == nil {
-		ids := []any{}
+	if rows, qerr := s.queryDB(`SELECT id, domain FROM asset_domains WHERE project_id=?`, projectID); qerr == nil {
+		ids := []int64{}
 		for rows.Next() {
 			var id int64
 			var d string
@@ -246,15 +282,15 @@ func (s *Store) CleanupFPAssets(projectID int64, entries []string) (ips, domains
 			}
 		}
 		rows.Close()
-		if len(ids) > 0 {
-			if _, derr := s.db.Exec(`DELETE FROM asset_domains WHERE id IN (`+phN(len(ids))+`)`, ids...); derr == nil {
-				domains = int64(len(ids))
-			}
+		if n, derr := s.deleteBatch(`DELETE FROM asset_domains WHERE id IN (`, ids); derr != nil {
+			return ips, domains, webs, urls, derr
+		} else {
+			domains = n
 		}
 	}
 	// Web（URL/host 命中）→ 级联其 URL 与指纹
-	if rows, qerr := s.db.Query(`SELECT id, url FROM asset_web WHERE project_id=?`, projectID); qerr == nil {
-		ids := []any{}
+	if rows, qerr := s.queryDB(`SELECT id, url FROM asset_web WHERE project_id=?`, projectID); qerr == nil {
+		ids := []int64{}
 		urlVals := []string{}
 		for rows.Next() {
 			var id int64
@@ -266,22 +302,28 @@ func (s *Store) CleanupFPAssets(projectID int64, entries []string) (ips, domains
 		}
 		rows.Close()
 		for _, u := range urlVals {
-			s.db.Exec(`DELETE FROM asset_fingerprints WHERE project_id=? AND web_url=?`, projectID, u)
+			s.execDB(`DELETE FROM asset_fingerprints WHERE project_id=? AND web_url=?`, projectID, u)
 		}
 		if len(ids) > 0 {
 			// 级联其衍生 URL（按 web_id，与 DeleteWebCascade 同口径，避免悬空 web_id 孤儿）
-			args := make([]any, 0, len(ids)+1)
-			args = append(args, projectID)
-			args = append(args, ids...)
-			s.db.Exec(`DELETE FROM asset_urls WHERE project_id=? AND web_id IN (`+phN(len(ids))+`)`, args...)
-			if _, derr := s.db.Exec(`DELETE FROM asset_web WHERE id IN (`+phN(len(ids))+`)`, ids...); derr == nil {
-				webs = int64(len(ids))
+			for _, chunk := range chunkInt64(ids, sqlVarChunk) {
+				args := make([]any, 0, len(chunk)+1)
+				args = append(args, projectID)
+				args = append(args, chunkToAny(chunk)...)
+				if _, derr := s.execDB(`DELETE FROM asset_urls WHERE project_id=? AND web_id IN (`+phN(len(chunk))+`)`, args...); derr != nil {
+					return ips, domains, webs, urls, derr
+				}
 			}
+		}
+		if n, derr := s.deleteBatch(`DELETE FROM asset_web WHERE id IN (`, ids); derr != nil {
+			return ips, domains, webs, urls, derr
+		} else {
+			webs = n
 		}
 	}
 	// 独立 URL（web 已删或本就独立的，按 URL 本身命中）
-	if rows, qerr := s.db.Query(`SELECT id, url FROM asset_urls WHERE project_id=?`, projectID); qerr == nil {
-		ids := []any{}
+	if rows, qerr := s.queryDB(`SELECT id, url FROM asset_urls WHERE project_id=?`, projectID); qerr == nil {
+		ids := []int64{}
 		for rows.Next() {
 			var id int64
 			var u string
@@ -290,13 +332,29 @@ func (s *Store) CleanupFPAssets(projectID int64, entries []string) (ips, domains
 			}
 		}
 		rows.Close()
-		if len(ids) > 0 {
-			if _, derr := s.db.Exec(`DELETE FROM asset_urls WHERE id IN (`+phN(len(ids))+`)`, ids...); derr == nil {
-				urls = int64(len(ids))
-			}
+		if n, derr := s.deleteBatch(`DELETE FROM asset_urls WHERE id IN (`, ids); derr != nil {
+			return ips, domains, webs, urls, derr
+		} else {
+			urls = n
 		}
 	}
 	return ips, domains, webs, urls, nil
+}
+
+// deleteBatch 分批执行 `DELETE FROM x WHERE id IN (...)`（前缀需以 " (" 结尾），
+// 返回累计删除行数；任何一批失败即返回错误（避免静默漏删）
+func (s *Store) deleteBatch(prefix string, ids []int64) (int64, error) {
+	var total int64
+	for _, chunk := range chunkInt64(ids, sqlVarChunk) {
+		res, err := s.execDB(prefix+phN(len(chunk))+`)`, chunkToAny(chunk)...)
+		if err != nil {
+			return total, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			total += n
+		}
+	}
+	return total, nil
 }
 
 // phN 生成 n 个问号占位符

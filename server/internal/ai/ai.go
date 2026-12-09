@@ -302,29 +302,140 @@ func hasVersionSuffix(b string) bool {
 	return true
 }
 
-// parseVerdict 从 AI 回复中提取 JSON
+// parseVerdict 从 AI 回复中提取 JSON。
+// 模型常在 JSON 前后带说明文字、或一段回复里夹多个大括号片段，简单取"首个 { 到末个 }"
+// 会把整段散文切成非法 JSON（如 "invalid character 'w'"）。改为平衡括号扫描：
+// 逐个 { 候选取其配对的 } 尝试解析，命中即返回；同时容忍中文标记值（实报/误报）。
 func parseVerdict(content string) (*Verdict, error) {
 	content = stripThinking(content)
 	// 优先取 ```json ... ``` / ``` ... ``` 围栏内容
 	if fenced := extractFenced(content); fenced != "" {
 		content = fenced
 	}
-	start := strings.Index(content, "{")
-	end := strings.LastIndex(content, "}")
-	if start < 0 || end < start {
-		return nil, fmt.Errorf("AI 回复不含 JSON: %s", truncate(content, 100))
+	var lastErr error
+	for i := 0; i < len(content); i++ {
+		if content[i] != '{' {
+			continue
+		}
+		end := matchingBrace(content, i)
+		if end < 0 {
+			continue
+		}
+		var v Verdict
+		cand := content[i : end+1]
+		if err := json.Unmarshal([]byte(cand), &v); err != nil {
+			// 常见失败：模型在 reasoning 里写中文语境双引号未转义
+			//（如 「命中词系"发扬精神"中…」），字符串在第一个内层 " 处提前闭合。
+			// 修复重试：内层引号仅在紧跟 JSON 结构字符（, } ] :）时才视为闭串，其余转义
+			if err2 := json.Unmarshal([]byte(repairUnescapedQuotes(cand)), &v); err2 != nil {
+				lastErr = err // 记住最后一次失败原因，继续尝试下一个 { 候选
+				continue
+			}
+		}
+		normalizeMark(&v)
+		if v.Mark == "confirmed" || v.Mark == "false_positive" {
+			return &v, nil
+		}
+		lastErr = fmt.Errorf("AI 返回无效 mark: %s", truncate(v.Mark, 40))
 	}
-	jsonStr := content[start : end+1]
+	if lastErr != nil {
+		return nil, fmt.Errorf("AI JSON 解析失败: %v（回复片段: %s）", lastErr, truncate(content, 120))
+	}
+	return nil, fmt.Errorf("AI 回复不含 JSON: %s", truncate(content, 100))
+}
 
-	var v Verdict
-	if err := json.Unmarshal([]byte(jsonStr), &v); err != nil {
-		return nil, fmt.Errorf("AI JSON 解析失败: %v", err)
+// repairUnescapedQuotes 修复 JSON 字符串值里未转义的双引号：
+// 处于字符串内时，遇到 " 先看其后首个非空白字符——是 JSON 结构字符（, } ] :）才当作闭串，
+// 否则视为正文引号转义为 \"。已正确转义的 \" 原样保留。
+func repairUnescapedQuotes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	inStr := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !inStr {
+			if c == '"' {
+				inStr = true
+			}
+			b.WriteByte(c)
+			continue
+		}
+		// 字符串内
+		if c == '\\' && i+1 < len(s) {
+			b.WriteByte(c)
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		if c == '"' {
+			j := i + 1
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
+				j++
+			}
+			if j >= len(s) || s[j] == ',' || s[j] == '}' || s[j] == ']' || s[j] == ':' {
+				inStr = false
+				b.WriteByte(c) // 合法闭串
+				continue
+			}
+			b.WriteByte('\\') // 正文引号：转义
+			b.WriteByte('"')
+			continue
+		}
+		b.WriteByte(c)
 	}
-	// 校验 mark 值
-	if v.Mark != "confirmed" && v.Mark != "false_positive" {
-		return nil, fmt.Errorf("AI 返回无效 mark: %s", v.Mark)
+	return b.String()
+}
+
+// matchingBrace 返回 s[start]（须为 '{'）配对的 '}' 下标：扫描时跳过字符串字面量中的括号；
+// 未闭合返回 -1。字符串内的未转义引号用与 repairUnescapedQuotes 相同的启发处理——
+// 引号后紧跟 JSON 结构字符（, } ] :）才视为闭串，否则当作正文继续留在字符串内
+//（否则奇数个内层引号会让真正的 } 被误判在字符串内，返回"未闭合"）。
+func matchingBrace(s string, start int) int {
+	depth := 0
+	inStr := false
+	esc := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				j := i + 1
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
+					j++
+				}
+				if j >= len(s) || s[j] == ',' || s[j] == '}' || s[j] == ']' || s[j] == ':' {
+					inStr = false // 合法闭串
+				}
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
 	}
-	return &v, nil
+	return -1
+}
+
+// normalizeMark 容忍模型返回的中文/别名标记（实报/误报/confirmed/true_positive 等）
+func normalizeMark(v *Verdict) {
+	switch strings.ToLower(strings.TrimSpace(v.Mark)) {
+	case "实报", "真实", "确认", "confirmed", "true_positive", "true positive", "valid", "real":
+		v.Mark = "confirmed"
+	case "误报", " false_positive", "false_positive", "false positive", "false", "invalid", "误判":
+		v.Mark = "false_positive"
+	}
+	v.Mark = strings.ToLower(strings.TrimSpace(v.Mark))
 }
 
 // stripThinking 剥离推理类模型（DeepSeek-R1 / QwQ 等）的思考过程：

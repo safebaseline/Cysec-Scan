@@ -21,10 +21,25 @@ type Config struct {
 	Scan      Scan              `yaml:"scan"`
 	Proxy     Proxy             `yaml:"proxy"`
 	Mapping   mapper.Config     `yaml:"mapping"`
+	Runtime   Runtime           `yaml:"runtime"` // 运行资源调控（内存/CPU：软内存上限、GC 比例、并行度）
 }
 
 // Proxy 全局出站代理（类型定义位于 netproxy，此处为别名）
 type Proxy = netproxy.Proxy
+
+// Runtime 运行资源优化机制（均可在 系统设置→运行资源 界面热调，立即生效）：
+//   - MemoryLimitPct：Go 软内存上限（系统内存百分比，如 70 = 系统内存的 70%）。接近上限时 GC
+//     加速回收，尽量把堆压在上限内（软限制，极端情况仍可能短时超出）；0 = 不限制。
+//     旧版绝对值 memory_limit_mb 仍可配置，启动时自动按系统内存换算为百分比
+//   - GCPercent：GOGC（堆相对活跃堆增长多少触发 GC，默认 100）。调低更省内存、调高更省 CPU
+//   - MaxProcs：GOMAXPROCS（并行线程上限，默认全部核心）。限制后 CPU 占用收敛，
+//     端口扫描/爬虫/nuclei 引擎并发随之下降
+type Runtime struct {
+	MemoryLimitPct int `yaml:"memory_limit_pct"`
+	MemoryLimitMB  int `yaml:"memory_limit_mb"` // 兼容旧配置：绝对值 MB，存在时换算为百分比
+	GCPercent      int `yaml:"gc_percent"`
+	MaxProcs       int `yaml:"max_procs"`
+}
 
 type Server struct {
 	Host string `yaml:"host"`
@@ -32,8 +47,18 @@ type Server struct {
 }
 
 type Database struct {
-	Driver string `yaml:"driver"`
-	Path   string `yaml:"path"`
+	Driver string `yaml:"driver"` // sqlite（默认）/ mysql
+	Path   string `yaml:"path"`   // sqlite 文件路径（driver=sqlite 时使用）
+	MySQL  MySQL  `yaml:"mysql"`  // driver=mysql 时使用（支持 Docker MySQL）
+}
+
+// MySQL 连接参数（Docker MySQL：host 填容器名或宿主机 IP）
+type MySQL struct {
+	Host     string `yaml:"host"`
+	Port     int    `yaml:"port"`
+	User     string `yaml:"user"`
+	Password string `yaml:"password"`
+	Database string `yaml:"database"`
 }
 
 type Worker struct {
@@ -54,6 +79,8 @@ type Scan struct {
 	WebAutoScan        bool     `yaml:"web_autoscan"`         // 新增 Web 资产实时漏洞扫描（全部来源）
 	TimeoutSeconds     int      `yaml:"timeout_seconds"`
 	MaxTargetsPerTask  int      `yaml:"max_targets_per_task"`
+	MaxRunningTasks    int      `yaml:"max_running_tasks"`    // 全局同时运行任务上限（<=0 取默认 2；超出留 pending 按优先级等待）
+	PortScanConcurrency int     `yaml:"port_scan_concurrency"` // 端口扫描单 IP 并发（<=0 取默认 256；全局突发 ≈ 任务并发数 × 本值）
 	AuthorizedCIDRs    []string `yaml:"authorized_cidrs"` // 空表示不额外限制（仍限定任务目标范围内）
 	TopPorts           []int    `yaml:"top_ports"`
 	MaxPortPerTarget   int      `yaml:"max_ports_per_target"`

@@ -2,12 +2,17 @@
 // started_at / ended_at / last_probe）统一写入中国时区（UTC+8）、24 小时制
 // 字符串 "2006-01-02 15:04:05"，不依赖 SQLite CURRENT_TIMESTAMP（其恒为 UTC）。
 // tokens.expires_at 为内部过期比对字段，保留 time.Time 带偏移格式，不在此列。
+// 时区定义在 model.LocalZone（最底层包），store/netproxy/vulnrule 共同引用。
 package store
 
-import "time"
+import (
+	"time"
+
+	"cysec/internal/model"
+)
 
 var (
-	localLocation = time.FixedZone("CST", 8*3600) // 中国标准时间 UTC+8
+	localLocation = model.LocalZone()
 	localTimeFmt  = "2006-01-02 15:04:05"
 )
 

@@ -35,7 +35,7 @@ func TestRealTemplateEventPackets(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	findings, err := RunNucleiBatch(ctx, []string{srv.URL}, []string{"fork-installer"}, 5)
+	findings, err := RunNucleiBatch(ctx, []string{srv.URL}, []string{"fork-installer"}, 5, nil)
 	if err != nil {
 		t.Fatalf("执行失败: %v", err)
 	}
@@ -91,7 +91,7 @@ http:
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	findings, err := RunNucleiBatch(ctx, []string{srv.URL}, []string{"cysec-uniform-403-test"}, 5)
+	findings, err := RunNucleiBatch(ctx, []string{srv.URL}, []string{"cysec-uniform-403-test"}, 5, nil)
 	if err != nil {
 		t.Fatalf("执行失败: %v", err)
 	}

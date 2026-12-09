@@ -12,9 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"cysec/internal/events"
 	"cysec/internal/model"
 	"cysec/internal/netproxy"
 	"cysec/internal/plugins"
+	"cysec/internal/store"
 	"cysec/internal/ua"
 	"cysec/internal/vulnrule"
 )
@@ -26,46 +28,198 @@ import (
 // xray / afrog 源规则仍由自研执行器在 detectWeb 内联执行。
 
 const (
-	nucleiScanQueueCap = 512
+	// nucleiScanQueueCap 队列容量：公司名任务一次可提交数百站点 + autoscan 实时通道
+	// 并发提交——容量不足会把提交整体丢弃（曾 512 满丢 134 条，站点漏扫）。提到 4096
+	// 后常规场景不再丢弃；job 为小结构体，内存开销可忽略。仍超限（>4096 积压）才丢弃
+	// 并有日志留痕
+	nucleiScanQueueCap = 4096
 	nucleiBatchWindow  = 5 * time.Second
 	nucleiBatchMax     = 20
+	// nucleiWorkers 并行消费 worker 数：单 worker 时「20 站 × 全量规则」单批可达小时级，
+	// 消费远慢于提交——队列积压后新提交被丢弃，漏洞扫描形同虚设。多 worker 并行消费
+	//（每 worker 一个引擎实例，内存开销换吞吐）；批内模板并发与目标并发由引擎配置约束，
+	// 不受 worker 数放大
+	nucleiWorkers = 3
 )
 
-// startNucleiScan 启动实时 nuclei 扫描消费循环（单 worker：引擎实例创建成本高）
+// startNucleiScan 启动 nuclei 扫描消费循环（多 worker 并行消费，各自独立批聚合：
+// 队列任务流被 worker 自然分片，批内 URL 去重保持同批不重复；跨 worker 的同 URL
+// 重复提交由 Upsert 漏洞幂等兜底）
 func (e *Engine) startNucleiScan() {
 	e.nucleiScanQueue = make(chan autoScanJob, nucleiScanQueueCap)
-	go func() {
-		for {
-			first, ok := <-e.nucleiScanQueue
-			if !ok {
-				return
-			}
-			batch := []autoScanJob{first}
-			timer := time.NewTimer(nucleiBatchWindow)
-		drain:
-			for len(batch) < nucleiBatchMax {
-				select {
-				case j := <-e.nucleiScanQueue:
-					batch = append(batch, j)
-				case <-timer.C:
-					break drain
+	for i := 0; i < nucleiWorkers; i++ {
+		go func() {
+			for {
+				first, ok := <-e.nucleiScanQueue
+				if !ok {
+					return
 				}
+				batch := []autoScanJob{first}
+				timer := time.NewTimer(nucleiBatchWindow)
+			drain:
+				for len(batch) < nucleiBatchMax {
+					select {
+					case j := <-e.nucleiScanQueue:
+						batch = append(batch, j)
+					case <-timer.C:
+						break drain
+					}
+				}
+				timer.Stop()
+				e.runNucleiBatchJobs(batch)
 			}
-			timer.Stop()
-			e.runNucleiBatchJobs(batch)
-		}
-	}()
+		}()
+	}
 }
 
-// SubmitNucleiScan 提交新 Web 资产的官方引擎扫描（队列满时丢弃并记日志）
-func (e *Engine) SubmitNucleiScan(taskID, projectID int64, url string) {
+// SubmitNucleiScan 提交新 Web 资产的官方引擎扫描（队列满时丢弃并记日志）。
+// 返回是否成功入队——真实任务（taskID>0）入队即登记任务级跟踪（nucleiPending），
+// 任务收尾据此判断是否仍有扫描在引擎队列中执行
+func (e *Engine) SubmitNucleiScan(taskID, projectID int64, url string) bool {
 	if e.nucleiScanQueue == nil || url == "" {
-		return
+		return false
 	}
 	select {
 	case e.nucleiScanQueue <- autoScanJob{taskID: taskID, projectID: projectID, url: url}:
+		if taskID > 0 {
+			e.nucleiTaskMu.Lock()
+			if e.nucleiPending == nil {
+				e.nucleiPending = map[int64]map[string]bool{}
+			}
+			if e.nucleiPending[taskID] == nil {
+				e.nucleiPending[taskID] = map[string]bool{}
+			}
+			if e.nucleiEnded == nil {
+				e.nucleiEnded = map[int64]bool{}
+			}
+			if e.nucleiTotal == nil {
+				e.nucleiTotal = map[int64]int{}
+			}
+			if e.nucleiCancel == nil {
+				e.nucleiCancel = map[int64]chan struct{}{}
+			}
+			if e.nucleiCancel[taskID] == nil {
+				e.nucleiCancel[taskID] = make(chan struct{}) // 跟踪存活期取消通道（终止即停引擎）
+			}
+			e.nucleiPending[taskID][url] = true
+			e.nucleiTotal[taskID]++
+			e.nucleiTaskMu.Unlock()
+		}
+		return true
 	default:
 		log.Printf("[nuclei] 扫描队列已满（%d），跳过 %s", nucleiScanQueueCap, url)
+		return false
+	}
+}
+
+// nucleiTrackEnded 主流程结束：登记「仅剩 nuclei 扫描未完成」标记。
+// 返回当前待完成站点数（0 = 引擎已完成，任务可直接收尾）
+func (e *Engine) nucleiTrackEnded(taskID int64) int {
+	e.nucleiTaskMu.Lock()
+	defer e.nucleiTaskMu.Unlock()
+	pend := 0
+	if s := e.nucleiPending[taskID]; s != nil {
+		pend = len(s)
+	}
+	if pend > 0 {
+		if e.nucleiEnded == nil {
+			e.nucleiEnded = map[int64]bool{}
+		}
+		e.nucleiEnded[taskID] = true
+	}
+	return pend
+}
+
+// NucleiStopForTask 终止按钮的引擎侧联动：广播任务级取消通道（中止在跑批次）、
+// 清空待完成集合（队列中未执行的提交不再执行）、清理跟踪表。返回被丢弃的站点数。
+// 任务主流程已退出（保持运行态等引擎）时 running 缺失，这是终止按钮能停到引擎的路径
+func (e *Engine) NucleiStopForTask(taskID int64) int {
+	e.nucleiTaskMu.Lock()
+	defer e.nucleiTaskMu.Unlock()
+	if ch, ok := e.nucleiCancel[taskID]; ok && ch != nil {
+		select {
+		case <-ch:
+		default:
+			close(ch) // 广播取消：在跑批次的中止监听立即触发
+		}
+	}
+	n := 0
+	if s := e.nucleiPending[taskID]; s != nil {
+		n = len(s)
+	}
+	delete(e.nucleiPending, taskID)
+	delete(e.nucleiEnded, taskID)
+	delete(e.nucleiTotal, taskID)
+	delete(e.nucleiCancel, taskID)
+	return n
+}
+
+// nucleiCancelCh 任务级取消通道（跟踪表存活期有效；无跟踪返回 nil）
+func (e *Engine) nucleiCancelCh(taskID int64) chan struct{} {
+	e.nucleiTaskMu.Lock()
+	defer e.nucleiTaskMu.Unlock()
+	if ch, ok := e.nucleiCancel[taskID]; ok {
+		return ch
+	}
+	return nil
+}
+
+// nucleiTrackBatchDone 一批 nuclei 扫描结束：批内站点从对应任务的待完成集合移除，
+// 推进任务进度；主流程已结束且集合清空的任务自动收尾置 done
+func (e *Engine) nucleiTrackBatchDone(jobs []autoScanJob) {
+	e.nucleiTaskMu.Lock()
+	finished := []int64{}
+	tasks := map[int64]bool{}
+	for _, j := range jobs {
+		if j.taskID <= 0 {
+			continue
+		}
+		tasks[j.taskID] = true
+		if s := e.nucleiPending[j.taskID]; s != nil {
+			delete(s, j.url)
+		}
+	}
+	for tid := range tasks {
+		total := e.nucleiTotal[tid]
+		pend := 0
+		if s := e.nucleiPending[tid]; s != nil {
+			pend = len(s)
+		}
+		if _, canceled := e.nucleiCancel[tid]; !canceled {
+			continue // 跟踪已清（任务终止/已收尾）：跳过
+		}
+		if total > 0 && !e.nucleiEnded[tid] {
+			continue // 主流程未结束（其他阶段仍在执行）：不推进任务进度
+		}
+		if total > 0 {
+			doneN := total - pend
+			if doneN < 0 {
+				doneN = 0
+			}
+			progress := doneN * 100 / total
+			if progress > 99 {
+				progress = 99 // 收尾置 100 由 finalize 完成
+			}
+			e.store.Exec(`UPDATE scan_tasks SET progress=? WHERE id=? AND status='running'`, progress, tid)
+		}
+		if e.nucleiEnded[tid] && pend == 0 && total > 0 {
+			finished = append(finished, tid)
+			delete(e.nucleiPending, tid)
+			delete(e.nucleiEnded, tid)
+			delete(e.nucleiTotal, tid)
+			delete(e.nucleiCancel, tid)
+		}
+	}
+	e.nucleiTaskMu.Unlock()
+	for _, tid := range finished {
+		res, err := e.store.Exec(`UPDATE scan_tasks SET status='done', progress=100, ended_at=? WHERE id=? AND status IN ('running','paused')`,
+			store.NowLocal(), tid)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				e.store.LogTask(tid, "info", "nuclei 官方引擎扫描全部完成，任务结束: done")
+				events.Publish("tasks")
+			}
+		}
 	}
 }
 
@@ -145,17 +299,35 @@ func (e *Engine) runNucleiBatchJobs(jobs []autoScanJob) {
 		return
 	}
 	e.taskLog(0, "info", fmt.Sprintf("nuclei 官方引擎：批次对 %d 个 Web 资产执行 %d 条启用规则", len(urls), len(ids)))
+	// 逐目标开始行：任务日志实时显示引擎对每个目标的扫描（批次含真实任务时归属该任务，
+	// 纯实时扫描批次走服务端日志）
+	batchTid := int64(0)
+	for _, j := range jobs {
+		if j.taskID > 0 {
+			batchTid = j.taskID
+			break
+		}
+	}
+	for _, u := range urls {
+		e.taskLog(batchTid, "info", "[nuclei] 开始扫描 "+u)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// 任一批内真实任务被取消 → 中止引擎扫描
+	// 任一批内真实任务被取消 → 中止引擎扫描。主流程未退出时用 running 的取消通道；
+	// 「保持运行态等引擎」任务主流程已退出（running 缺失）→ 回落任务级 nucleiCancel
+	// 通道（终止按钮经 NucleiStopForTask 广播），两条监听并存
 	go func() {
 		watched := []chan struct{}{}
 		seen := map[int64]bool{}
 		for _, j := range jobs {
 			if j.taskID > 0 && !seen[j.taskID] {
 				seen[j.taskID] = true
-				watched = append(watched, runCancel(e, j.taskID))
+				if ch := runCancel(e, j.taskID); ch != nil {
+					watched = append(watched, ch)
+				} else if ch := e.nucleiCancelCh(j.taskID); ch != nil {
+					watched = append(watched, ch)
+				}
 			}
 		}
 		select {
@@ -165,7 +337,27 @@ func (e *Engine) runNucleiBatchJobs(jobs []autoScanJob) {
 		}
 	}()
 
-	findings, err := vulnrule.RunNucleiBatch(ctx, urls, ids, maxInt(e.taskFor(jobs[0]).TimeoutSec, 5))
+	// 引擎内部日志实时转发任务日志（info+，verbose 引擎输出：逐目标/逐模板执行细节）。
+	// 批内含真实任务时归属该任务，纯实时扫描批次（全部合成任务）走服务端日志。
+	// 限流：每批次上限 400 行（12000 规则 × 20 站点的 verbose 输出可能数千行），
+	// 超出丢弃并提示一次——任务日志接口取最新 2000 条，逐目标开始行不受影响
+	logCap, logDropped := 400, 0
+	onLog := func(msg string) {
+		if logCap <= 0 {
+			logDropped++
+			return
+		}
+		logCap--
+		tid := int64(0)
+		for _, j := range jobs {
+			if j.taskID > 0 {
+				tid = j.taskID
+				break
+			}
+		}
+		e.taskLog(tid, "info", "[nuclei] "+msg)
+	}
+	findings, err := vulnrule.RunNucleiBatch(ctx, urls, ids, maxInt(e.taskFor(jobs[0]).TimeoutSec, 5), onLog)
 	if err != nil {
 		e.taskLog(jobs[0].taskID, "warn", "nuclei 引擎执行异常: "+err.Error())
 	}
@@ -261,6 +453,11 @@ func (e *Engine) runNucleiBatchJobs(jobs []autoScanJob) {
 	if matched == 0 {
 		e.taskLog(0, "info", fmt.Sprintf("nuclei 官方引擎：批次 %d 个资产未检出漏洞", len(urls)))
 	}
+	if logDropped > 0 {
+		e.taskLog(batchTid, "info", fmt.Sprintf("[nuclei] 本批次引擎明细日志过多，已省略 %d 行（逐目标开始行与检出记录不受影响）", logDropped))
+	}
+	// 批次结束：批内站点的任务级跟踪推进（进度更新 / 全部完成自动收尾）
+	e.nucleiTrackBatchDone(jobs)
 }
 
 // taskURLSummary 任务日志摘要（真实任务给简短说明；合成任务只走服务端日志）
@@ -297,7 +494,7 @@ func (e *Engine) ScanAssetsWithNucleiRules(ruleIDs []string, timeoutSec int) int
 	if len(urls) == 0 {
 		return 0
 	}
-	findings, err := vulnrule.RunNucleiBatch(context.Background(), urls, ruleIDs, timeoutSec)
+	findings, err := vulnrule.RunNucleiBatch(context.Background(), urls, ruleIDs, timeoutSec, nil)
 	if err != nil {
 		log.Printf("[nuclei] 新增规则扫描异常: %v", err)
 	}

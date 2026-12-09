@@ -20,7 +20,6 @@ import (
 	"cysec/internal/plugins"
 	"cysec/internal/store"
 	"cysec/internal/subdomain"
-	"cysec/internal/vulnrule"
 
 	_ "cysec/plugins/builtin" // 注册内置插件
 )
@@ -41,6 +40,19 @@ type Engine struct {
 	sensWords []string     // 生效敏感字词表（nil = 未加载）
 	sensDark  []string     // 生效暗链关键词订阅部分（nil = 未加载）
 	subUpdMu  sync.Mutex   // 订阅拉取串行化（手动/自动并发触发）
+
+	// nucleiTaskMu / nucleiPending / nucleiEnded / nucleiTotal 任务级 nuclei 引擎
+	// 扫描跟踪：vulnscan 阶段提交的站点在共享队列异步执行，任务保持运行态直至
+	// 本任务提交的扫描全部完成，由消费侧回调收尾置 done（进度随批次完成推进）。
+	// nucleiCancel 任务级取消通道（跟踪表存活期间可广播）——「保持运行态等引擎」
+	// 的任务主流程已退出、running 注册已删，终止按钮经此通道停止引擎扫描并清空
+	// 待完成集合（批次监听在 running 缺失时回落到本通道）。
+	// 内存态：服务重启队列丢失时任务会停留运行态，用「重启」按钮重新执行即可
+	nucleiTaskMu  sync.Mutex
+	nucleiPending map[int64]map[string]bool // taskID → 待完成站点集合
+	nucleiEnded   map[int64]bool            // taskID → 主流程已结束、仅剩 nuclei 待完成
+	nucleiTotal   map[int64]int             // taskID → 提交站点总数（进度分母）
+	nucleiCancel  map[int64]chan struct{}   // taskID → 取消通道（跟踪存活期）
 }
 
 // taskRun 任务运行句柄：cancel 关闭即取消；pause/resume 用"关闭=广播"传递信号——
@@ -131,7 +143,11 @@ func (e *Engine) monitorLoop() {
 	}
 }
 
-// pollLoop 任务轮询：取 pending 任务按优先级执行（MVP 单机 Worker；多 Worker 可通过共享队列扩展）
+// pollLoop 任务轮询：取 pending 任务按优先级执行（MVP 单机 Worker；多 Worker 可通过共享队列扩展）。
+// 全局任务并发上限（H3）：运行中任务数达到 scan.max_running_tasks（默认 2）时 pending 留队等待，
+// 防止 N 个任务同时并行（各自 8 并发 IP worker + 端口 256 并发）造成资源与目标侧压力失控；
+// priority 仅决定启动顺序，不突破上限。计数取内存存活执行（len(e.running)），
+// 不受重启遗留的僵尸 running 行影响。
 func (e *Engine) pollLoop() {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -140,6 +156,9 @@ func (e *Engine) pollLoop() {
 		case <-e.stopPoll:
 			return
 		case <-ticker.C:
+			if e.runningCount() >= e.maxRunningTasks() {
+				continue
+			}
 			id, ok := e.store.NextPendingTask()
 			if !ok {
 				continue
@@ -147,6 +166,23 @@ func (e *Engine) pollLoop() {
 			go e.Execute(id)
 		}
 	}
+}
+
+// defaultMaxRunningTasks 全局同时运行任务默认上限（配置 <=0 时生效）
+const defaultMaxRunningTasks = 2
+
+func (e *Engine) maxRunningTasks() int {
+	if e.cfg.Scan.MaxRunningTasks > 0 {
+		return e.cfg.Scan.MaxRunningTasks
+	}
+	return defaultMaxRunningTasks
+}
+
+// runningCount 当前存活执行的任务数（含暂停态；不含 autoscan/nuclei 等队列 worker）
+func (e *Engine) runningCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.running)
 }
 
 // IsRunning 判断任务是否存在存活执行协程
@@ -202,18 +238,35 @@ func (e *Engine) Execute(taskID int64) {
 	}
 	e.store.UpdateTask(taskID, map[string]any{"status": "running", "started_at": store.NowLocal()})
 	e.store.LogTask(taskID, "info", "任务开始执行，模式="+task.Mode+"，阶段="+phaseSummary(task))
+	// 端口口径：custom = 使用系统设置「自定义端口范围」卡片中的全局配置；
+	// 未手动保存过时使用内置默认自定义端口集（39 个 Web/管理端口）
+	if strings.EqualFold(strings.TrimSpace(task.Ports), "custom") {
+		custom, _ := e.store.GetSetting("custom_ports")
+		task.Ports = strings.TrimSpace(custom)
+		if task.Ports == "" {
+			task.Ports = DefaultCustomPortsSpec()
+			e.store.LogTask(taskID, "info", fmt.Sprintf("任务端口使用内置默认自定义端口集：%d 个（系统设置未手动保存自定义端口）", len(DefaultCustomPorts())))
+		} else {
+			spec := task.Ports
+			if len(spec) > 120 {
+				spec = spec[:120] + "…"
+			}
+			e.store.LogTask(taskID, "info", "任务端口使用系统设置的自定义端口范围："+spec)
+		}
+	}
+	ResetAIAutoCount(taskID) // 重置该任务的 AI 自动研判配额
 	if netproxy.Enabled() {
 		e.store.LogTask(taskID, "info", "全局代理已启用：Web 探测与漏洞扫描走代理，端口扫描/服务识别走直连")
 	}
 
 	// 目标解析（授权范围）
-	ips, domains, urls, err := ParseTargets(task.Targets, task.TargetType, e.cfg.Scan.MaxTargetsPerTask)
+	ips, domains, urls, orgs, err := ParseTargets(task.Targets, task.TargetType, e.cfg.Scan.MaxTargetsPerTask)
 	if err != nil {
 		e.store.UpdateTask(taskID, map[string]any{"status": "failed", "error": err.Error(), "ended_at": store.NowLocal()})
 		e.store.LogTask(taskID, "error", "目标解析失败: "+err.Error())
 		return
 	}
-	e.store.LogTask(taskID, "info", fmt.Sprintf("目标解析完成: %d IP, %d Domain, %d URL", len(ips), len(domains), len(urls)))
+	e.store.LogTask(taskID, "info", fmt.Sprintf("目标解析完成: %d IP, %d Domain, %d URL, %d 公司名", len(ips), len(domains), len(urls), len(orgs)))
 	// 项目误报资产配置：命中的后续采集资产不再入库
 	task.FPIgnores = e.store.GetFPAssets(task.ProjectID)
 	if len(task.FPIgnores) > 0 {
@@ -228,6 +281,11 @@ func (e *Engine) Execute(taskID int64) {
 	task.FPTechs = e.store.GetFPTechs(task.ProjectID)
 	if len(task.FPTechs) > 0 {
 		e.store.LogTask(taskID, "info", fmt.Sprintf("技术栈过滤生效：%v（指纹命中的 Web 资产不入库）", task.FPTechs))
+	}
+	// 项目资产范围配置：非空时仅收录命中范围的 IP/域名（范围外不入库）
+	task.ScopeIncludes = e.store.GetScopeAssets(task.ProjectID)
+	if len(task.ScopeIncludes) > 0 {
+		e.store.LogTask(taskID, "info", fmt.Sprintf("资产范围过滤生效：%d 条（仅收录范围内的 IP/域名，范围外不入库）", len(task.ScopeIncludes)))
 	}
 
 	// 域名一致性校验基准：任务输入的域名根（设置开关关闭或纯 IP 任务时为空=放行）
@@ -261,6 +319,11 @@ func (e *Engine) Execute(taskID int64) {
 				e.upsertDomain(task, d, "")
 				for _, r := range plugins.AllResolvers() {
 					if ip, cname, err := r.Resolve(d); err == nil && ip != "" {
+						// DNS 中间盒（广告拦截/防火墙型解析）对失败解析常返回 0.0.0.0/::：
+						// 无效应答不入流水线，继续尝试下一个 resolver
+						if rip := net.ParseIP(ip); rip == nil || rip.IsUnspecified() {
+							continue
+						}
 						// 目标域名是用户显式指定的扫描对象，其解析 IP 一律纳入授权范围，
 						// 加入 IP 列表参与后续端口扫描与资产收集
 						ipsMu.Lock()
@@ -288,9 +351,14 @@ func (e *Engine) Execute(taskID int64) {
 		return
 	default:
 	}
+	// 资产收集阶段门控：子域名爆破/证书透明度/空间测绘/反向DNS 属"资产收集"勾选控制的
+	// 采集扩展，未勾选时不执行（仅处理任务显式目标：目标域名解析/URL 探测/公司名收集——
+	// 后续漏洞/弱点阶段依赖目标本身可达）。旧版任务（phases 空）语义含 collect，不受影响。
+	collectOn := phaseOn(task, "collect")
+	mapped := map[string]bool{} // 通道③已测绘精确查询的搜索引擎域名（spaceMapping 跳过防重复配额消耗）
 	// 子域名收集（爆破 + 证书透明度）；任务域名与收集到的子域名随后按 https/http 探测为 Web 资产
 	webDomains := append([]string{}, domains...)
-	if e.cfg.Scan.SubdomainBrute {
+	if collectOn && e.cfg.Scan.SubdomainBrute {
 		for _, d := range domains {
 			if runCanceled(e, task.ID) {
 				e.finishCanceled(taskID)
@@ -304,7 +372,7 @@ func (e *Engine) Execute(taskID int64) {
 		}
 	}
 	// 证书透明度被动收集：不依赖字典，能发现历史子域（crt.name）
-	if e.cfg.Scan.SubdomainCertQuery {
+	if collectOn && e.cfg.Scan.SubdomainCertQuery {
 		for _, d := range domains {
 			if runCanceled(e, task.ID) {
 				e.finishCanceled(taskID)
@@ -323,9 +391,86 @@ func (e *Engine) Execute(taskID int64) {
 	// 域名 Web 探测：vhost/CDN 场景下同一 IP 承载多个站点，按域名（Host 头）探测补充 Web 资产
 	e.probeDomainWebs(task, webDomains)
 
+	// 公司名称 → 互联网资产：空间测绘组织维度查询（FOFA org= / Quake org: / Shodan org: /
+	// 0.zone 标题）+ 搜索引擎采集（Bing/DDG），结果入库并把发现的 IP/域名并入本轮目标。
+	// 公司名为用户显式目标，不受"资产收集"勾选限制
+	if len(orgs) > 0 {
+		known := make(map[string]bool, len(domains))
+		for _, d := range domains {
+			known[d] = true
+		}
+		ips, domains = e.orgAssetCollect(task, orgs, ips, domains, mapped)
+		// 移动资产发现（小程序/公众号/APP）：公司名任务自动执行——数字资产按公司维度
+		// 采集，不再依赖「代码泄露」阶段勾选（0.zone app 查询，仅 VIP 账户可用）
+		e.runDigitalPhase(task, orgs)
+		// 采集到的新域名补齐采集流水线：域名解析与子域名收集在上方已执行过（当时这些域名
+		// 尚未发现），此处按任务同样的勾选项补做——DNS 解析并入 IP 端口扫描流水线，
+		// 勾选子域名爆破/证书收集时对新域名同样执行（发现的子域并入解析与 Web 探测），
+		// 全部参与 Web 探测。否则搜索引擎带回的域名仅入库域名与站点根，
+		// 无 IP 关联、无端口覆盖、无子域扩展、无非常用端口 vhost 站点
+		newDomains := []string{}
+		for _, d := range domains {
+			if !known[d] {
+				newDomains = append(newDomains, d)
+			}
+		}
+		extDomains := append([]string{}, newDomains...) // 采集域名 + 其爆破/证书发现的子域
+		for _, d := range newDomains {
+			select {
+			case <-runCancel(e, task.ID):
+				e.finishCanceled(taskID)
+				return
+			default:
+			}
+			// 子域名扩展与主流程同条件（勾选资产收集且勾选子域名爆破/开启证书收集；
+			// 旧版空 phases 任务语义含 collect 与子域爆破）
+			if collectOn && e.cfg.Scan.SubdomainBrute && (task.SubdomainBrute || task.Phases == "") {
+				var names []string
+				ips, names = e.bruteSubdomains(task, d, ips)
+				extDomains = append(extDomains, names...)
+			}
+			if collectOn && e.cfg.Scan.SubdomainCertQuery {
+				var names []string
+				ips, names = e.certSubdomains(task, d, ips)
+				extDomains = append(extDomains, names...)
+			}
+		}
+		for _, d := range extDomains {
+			select {
+			case <-runCancel(e, task.ID):
+				e.finishCanceled(taskID)
+				return
+			default:
+			}
+			e.upsertDomain(task, d, "")
+			for _, r := range plugins.AllResolvers() {
+				if ip, cname, err := r.Resolve(d); err == nil && ip != "" {
+					ips = appendIfNew(ips, ip)
+					e.upsertDomain(task, d, ip)
+					if cname != "" {
+						e.store.Exec(`UPDATE asset_domains SET cname=? WHERE project_id=? AND domain=?`, cname, task.ProjectID, d)
+					}
+					break
+				}
+			}
+		}
+		if len(newDomains) > 0 {
+			webDomains = append(webDomains, extDomains...)
+			e.probeDomainWebs(task, extDomains)
+			e.store.LogTask(taskID, "info", fmt.Sprintf("公司资产收集：%d 个新域名（含子域扩展共 %d 个）已解析并入端口扫描与 Web 探测流程",
+				len(newDomains), len(extDomains)))
+		}
+	}
+
 	// 空间资产测绘（所有模式）：IP/域名 → FOFA/Quake/Shodan/0.zone/ZoomEye 等 Provider
-	// 测绘结果自动归一为资产并建立关联，测绘新发现的 IP 纳入后续本地扫描验证
-	ips = e.spaceMapping(task, ips, domains)
+	// 测绘结果自动归一为资产并建立关联，测绘新发现的 IP 纳入后续本地扫描验证；
+	// mapped 为通道③（搜索引擎域名测绘关联）已查询过的域名——跳过防重复消耗配额
+	if collectOn {
+		ips = e.spaceMapping(task, ips, domains, mapped)
+
+		// 反向 DNS 域名发现：对全部目标/测绘 IP 做 PTR 反查补充域名线索（技术路线 4.2 第 3 步）
+		e.reverseDNSCollect(task, ips)
+	}
 
 	// IP 流水线（并发受任务配置限制）
 	sem := make(chan struct{}, maxInt(task.Concurrency, 1))
@@ -333,6 +478,10 @@ func (e *Engine) Execute(taskID int64) {
 	total := len(ips)
 	done := 0
 	var progMu sync.Mutex
+	// 端口范围留空时使用内置默认端口集：记录一次实际端口数，便于日志核对
+	if phaseOn(task, "portscan") && strings.TrimSpace(task.Ports) == "" && len(ips) > 0 {
+		e.store.LogTask(taskID, "info", fmt.Sprintf("端口扫描使用默认端口集：%d 个端口（任务未填写端口范围）", len(DefaultPortsByMode(task.Mode, e.cfg.Scan.TopPorts))))
+	}
 	for _, ip := range ips {
 		wg.Add(1)
 		go func(ip string) {
@@ -361,45 +510,25 @@ func (e *Engine) Execute(taskID int64) {
 	}
 	wg.Wait()
 
+	// 泄露检测阶段：外部数据源查询（0.zone/盘他），耗时短，前置于弱点检测等长耗时
+	// 阶段执行——即使任务中途被终止也已拿到结果。
+	// 移动资产发现已移出：公司名任务在资产收集阶段自动执行（见上方 orgs 块），
+	// 不再依赖「代码泄露」阶段勾选
+	if phaseOn(task, "codeleak") {
+		e.runCodeLeakPhase(task, orgs, domains)
+	}
+	if phaseOn(task, "panleak") {
+		e.runPanLeakPhase(task, orgs, domains)
+	}
+
 	// 子域名+端口拼接探测：域名按其解析 IP 本轮发现的开放 Web 端口拼 http(s)://域名:端口
 	// 补充探测（覆盖非常用端口上的 vhost 站点；80/443 已由 probeDomainWebs 默认探测覆盖）
 	e.probeDomainPortWebs(task, webDomains)
 
-	// 独立阶段补扫：未选择"资产收集"，或选择了采集但未选"端口扫描"（本轮不产生新 Web 资产），
-	// 此时所选漏洞扫描/弱点检测对项目存量 Web 资产执行；本轮任务已内联检测过的资产（含域名
-	// 探测/URL 导入路径发现的新 Web）跳过，避免同任务内重复扫描；白名单资产不执行漏洞扫描
+	// 端口扫描补扫：未勾资产收集或未勾端口扫描（本轮 IP 流水线未执行端口扫描）时，
+	// 对项目存量 IP 逐个补全套扫描（串行；本轮已扫 IP 由标记跳过）。
+	// 放在弱/漏补扫之前：其 detectWeb 新发现的 Web 会进入随后取得的补扫列表。
 	if !phaseOn(task, "collect") || !phaseOn(task, "portscan") {
-		webs := e.store.WebsOfProject(task.ProjectID)
-		if phaseOn(task, "vulnscan") {
-			scanned, skipped := 0, 0
-			for i := range webs {
-				w := &webs[i]
-				if e.assetScanned(taskID, "vuln", w.URL) || e.whitelistHit(w.IP, w.Domain, w.URL) {
-					skipped++
-					continue
-				}
-				e.runVulnRules(task, &plugins.WebResult{URL: w.URL, IP: w.IP, Domain: w.Domain, Port: w.Port})
-				e.SubmitNucleiScan(task.ID, task.ProjectID, w.URL)
-				scanned++
-			}
-			e.store.LogTask(taskID, "info", fmt.Sprintf("漏洞扫描阶段：对项目 Web 资产执行规则库 %d 个（跳过本轮已扫/白名单 %d 个）", scanned, skipped))
-		}
-		if phaseOn(task, "weakness") {
-			scanned, skipped := 0, 0
-			for i := range webs {
-				w := &webs[i]
-				if e.assetScanned(taskID, "weak", w.URL) {
-					skipped++
-					continue
-				}
-				timeout := maxInt(task.TimeoutSec, 5)
-				wr := &plugins.WebResult{URL: w.URL, IP: w.IP, Domain: w.Domain, Port: w.Port, Title: w.Title}
-				// WIH 随 runWeaknessScan 的全站爬取执行（每个爬取页面 + 全站每个 JS），无需单独补跑
-				e.runWeaknessScan(task, wr, timeout)
-				scanned++
-			}
-			e.store.LogTask(taskID, "info", fmt.Sprintf("弱点检测阶段：对项目 Web 资产执行链接爬取与 WIH 检测 %d 个（跳过本轮已扫 %d 个）", scanned, skipped))
-		}
 		if phaseOn(task, "portscan") {
 			ipsOf := e.store.IPsOfProject(task.ProjectID)
 			scanned := 0
@@ -418,11 +547,79 @@ func (e *Engine) Execute(taskID int64) {
 			}
 			e.store.LogTask(taskID, "info", fmt.Sprintf("端口扫描阶段：对项目 %d 个 IP 资产执行端口扫描", scanned))
 		}
-		if phaseOn(task, "alive") {
-			e.runAliveCheck(task)
-		}
-	} else if phaseOn(task, "alive") {
+	}
+	// 存活复核（M1 前置）：先于弱/漏补扫执行——不可达站点退库后不再消耗爬取预算。
+	// 本轮新发现的站点在 detectWeb 探测时已确认存活，此处复核的是存量列表。
+	if phaseOn(task, "alive") {
 		e.runAliveCheck(task)
+	}
+	// 漏洞/弱点补扫（H1 发现与检测分离）：不再限定 collect/portscan 组合、始终执行——
+	// 主任务的发现路径已不内联弱/漏（autoscan 实时路径除外），统一在此对项目存量 Web
+	// 资产执行规则库与全站爬取；列表在 alive 退库之后取得，避免对已退库站点浪费预算。
+	webs := e.store.WebsOfProject(task.ProjectID)
+	if phaseOn(task, "vulnscan") {
+		scanned, skipped, submitted := 0, 0, 0
+		seenKey := map[string]bool{} // 同站多形态行（http/https 变体、根斜杠差异）按 host 键收敛为一次扫描
+		for i := range webs {
+			w := &webs[i]
+			key := assetScanKey("vuln", w.URL)
+			if seenKey[key] {
+				skipped++
+				continue
+			}
+			seenKey[key] = true
+			if e.assetScanned(taskID, "vuln", w.URL) || e.whitelistHit(w.IP, w.Domain, w.URL) {
+				skipped++
+				continue
+			}
+			// 内置规则库（自研轻量匹配）已移除：漏洞扫描统一提交 nuclei 官方引擎
+			if e.SubmitNucleiScan(task.ID, task.ProjectID, w.URL) {
+				submitted++
+			}
+			scanned++
+		}
+		e.store.LogTask(taskID, "info", fmt.Sprintf("漏洞扫描阶段：对项目 Web 资产提交 nuclei 官方引擎扫描 %d 个（跳过本轮已扫/白名单 %d 个）", scanned, skipped))
+		_ = submitted
+	}
+	if phaseOn(task, "weakness") {
+		// 站点级有界并发（H2）：项目数百站点逐个串行爬取时任务时长失控（Σ 单站预算），
+		// 3 个站点同时爬取——每站内部仍受单站时间上限与任务取消控制，入库路径线程安全。
+		const weaknessSitesConcurrency = 3
+		scanned, skipped := 0, 0
+		seenKey := map[string]bool{} // 同站多形态行按 host 键收敛为一次爬取
+		var scanMu sync.Mutex
+		ssem := make(chan struct{}, weaknessSitesConcurrency)
+		var swg sync.WaitGroup
+	scanLoop:
+		for i := range webs {
+			w := &webs[i]
+			key := assetScanKey("weak", w.URL)
+			if seenKey[key] || e.assetScanned(taskID, "weak", w.URL) {
+				skipped++
+				continue
+			}
+			seenKey[key] = true
+			select {
+			case <-runCancel(e, taskID):
+				break scanLoop // 在途站点由内部取消控制收尾，其余不再启动
+			default:
+			}
+			ssem <- struct{}{}
+			swg.Add(1)
+			go func(w model.AssetWeb) {
+				defer swg.Done()
+				defer func() { <-ssem }()
+				timeout := maxInt(task.TimeoutSec, 5)
+				wr := &plugins.WebResult{URL: w.URL, IP: w.IP, Domain: w.Domain, Port: w.Port, Title: w.Title}
+				// WIH 随 runWeaknessScan 的全站爬取执行（每个爬取页面 + 全站每个 JS），无需单独补跑
+				e.runWeaknessScan(task, wr, timeout)
+				scanMu.Lock()
+				scanned++
+				scanMu.Unlock()
+			}(*w)
+		}
+		swg.Wait()
+		e.store.LogTask(taskID, "info", fmt.Sprintf("弱点检测阶段：对项目 Web 资产执行链接爬取与 WIH 检测 %d 个（跳过本轮已扫 %d 个）", scanned, skipped))
 	}
 
 	// 注：新增 Web 资产的默认漏洞扫描已由实时扫描器（autoscan）承担——
@@ -439,8 +636,19 @@ func (e *Engine) Execute(taskID int64) {
 	default:
 	}
 	e.mu.Unlock()
-	e.store.UpdateTask(taskID, map[string]any{"status": status, "progress": 100, "ended_at": store.NowLocal()})
-	e.store.LogTask(taskID, "info", "任务结束: "+status)
+	if status == "canceled" {
+		// 防覆盖：收尾期间用户可能已"重启"（requeue 为 pending），不得把新执行打回 canceled
+		e.store.Exec(`UPDATE scan_tasks SET status='canceled', progress=100, ended_at=? WHERE id=? AND status!='pending'`,
+			store.NowLocal(), taskID)
+		e.store.LogTask(taskID, "info", "任务结束: "+status)
+	} else if pend := e.nucleiTrackEnded(taskID); pend > 0 {
+		// 本任务提交的 nuclei 扫描仍在共享队列执行：任务保持运行态，进度随批次完成
+		// 由消费侧回调推进；全部扫描结束时回调收尾置 done（状态非运行/暂停则不覆盖）
+		e.store.LogTask(taskID, "info", fmt.Sprintf("规则扫描提交完成：%d 个站点仍在 nuclei 引擎队列执行中，任务保持运行态直至引擎完成（完成后自动收尾）", pend))
+	} else {
+		e.store.UpdateTask(taskID, map[string]any{"status": status, "progress": 100, "ended_at": store.NowLocal()})
+		e.store.LogTask(taskID, "info", "任务结束: "+status)
+	}
 }
 
 // domainConsistencyEnabled 读取域名一致性校验开关（默认开启）
@@ -467,9 +675,18 @@ func apexRootsOf(task *model.ScanTask) []string {
 
 // scanIP 单 IP 完整流水线：存活 -> 端口 -> 服务 -> Web -> 指纹 -> 风险
 func (e *Engine) scanIP(task *model.ScanTask, ip string) {
+	// 无效地址守卫：0.0.0.0/:: 等未指定地址不是可扫描资产（测绘占位/解析应答漏入的兜底）
+	if rip := net.ParseIP(ip); rip == nil || rip.IsUnspecified() {
+		return
+	}
 	// 误报资产配置：IP（或所在网段）命中则整体跳过
 	if store.FPAssetIgnored(task.FPIgnores, "ip", ip) {
 		e.store.LogTask(task.ID, "info", ip+" 命中误报资产配置，跳过")
+		return
+	}
+	// 资产范围配置：非空时不在范围内的 IP 整体跳过
+	if !store.InAssetScope(task.ScopeIncludes, "ip", ip) {
+		e.store.LogTask(task.ID, "info", ip+" 不在资产收录范围内，跳过")
 		return
 	}
 	// 1. 资产入库 + 存活探测
@@ -489,7 +706,7 @@ func (e *Engine) scanIP(task *model.ScanTask, ip string) {
 		}
 	}
 
-	// 2. 端口扫描：快速=常见端口，标准=Top1000，深度=全端口（任务显式指定优先）
+	// 2. 端口扫描：快速=常见端口，标准/自定义（未填端口）=内置默认端口集，深度=全端口（任务显式指定优先）
 	// 端口扫描为独立阶段：未勾选时仅完成资产入库与存活探测
 	if !phaseOn(task, "portscan") {
 		e.store.LogTask(task.ID, "info", ip+" 跳过端口扫描（未勾选端口扫描阶段）")
@@ -567,6 +784,10 @@ func (e *Engine) detectWeb(task *model.ScanTask, webURL, ip string, timeoutSec i
 	if store.FPAssetIgnored(task.FPIgnores, "web", w.URL) {
 		return
 	}
+	// 资产范围配置：非空时 host 不在范围内的 Web 不入库
+	if !store.InAssetScope(task.ScopeIncludes, "web", w.URL) {
+		return
+	}
 	// 服务器类型过滤：Server 头命中配置类型（子串）则不入库
 	if store.FPServerIgnored(task.FPServers, w.Server) {
 		return
@@ -579,6 +800,9 @@ func (e *Engine) detectWeb(task *model.ScanTask, webURL, ip string, timeoutSec i
 	})
 	if err != nil {
 		return
+	}
+	if webID == 0 {
+		return // 项目级删除拉黑：不写指纹、不做后续检测
 	}
 	// 技术指纹（提前到漏洞/弱点检测之前：技术栈过滤依赖指纹结果，命中即不入库）
 	fpBody := fetchBody(webURL, timeoutSec)
@@ -594,6 +818,11 @@ func (e *Engine) detectWeb(task *model.ScanTask, webURL, ip string, timeoutSec i
 	if len(techs) > 0 {
 		e.store.Exec(`UPDATE asset_web SET tech=? WHERE id=?`, strings.Join(techs, ","), webID)
 	}
+	// 证书关联发现：证书 SAN 中的域名入库为域名资产（第三方共享证书已过滤）。
+	// 属采集扩展：任务未勾选"资产收集"时不扩展（旧版空 phases 任务语义含 collect）
+	if phaseOn(task, "collect") {
+		e.certSANCollect(task, w)
+	}
 	// 技术栈过滤：指纹命中配置类型（子串）则该 Web 不入库——级联删除刚写入的 Web/URL/指纹并终止后续检测
 	if store.FPTechIgnored(task.FPTechs, strings.Join(techs, ",")) {
 		if _, derr := e.store.DeleteWebCascade(task.ProjectID, webID); derr == nil {
@@ -603,20 +832,21 @@ func (e *Engine) detectWeb(task *model.ScanTask, webURL, ip string, timeoutSec i
 	}
 	// 资产白名单：不对白名单内的资产执行任何漏洞扫描动作（发现/端口扫描不受影响）
 	whitelisted := task.Mode != "quick" && e.whitelistHit(w.IP, w.Domain, w.URL)
-	// 漏洞扫描执行条件：本任务勾选了漏洞扫描，或该项目存在勾选了漏洞扫描的任务（项目级意图——
-	// 项目里表达过要做漏洞扫描，该项目新增的 Web 资产即扫描）
-	vulnOn := phaseOn(task, "vulnscan") || e.projectWantsVulnScan(task.ProjectID)
+	// 漏洞扫描执行条件：仅本任务勾选了漏洞扫描阶段（任务之间执行内容相互独立——
+	// 不再回退「项目级意图」：项目里其他任务勾选的漏洞扫描不影响本任务的执行内容）。
+	// 未勾选任务发现的新 Web 资产仅入库不扫漏洞，后续由任意勾选漏洞扫描的任务的
+	// 补扫阶段统一覆盖（WebsOfProject 全量遍历，不会漏扫）
+	vulnOn := phaseOn(task, "vulnscan")
 	if isNew {
 		events.Publish("assets")
 		e.store.AddChange(model.AssetChange{ProjectID: task.ProjectID, TaskID: task.ID, AssetType: "web", Asset: w.URL, Change: "add", Detail: w.Title})
 		if whitelisted {
 			e.store.LogTask(task.ID, "info", fmt.Sprintf("资产 %s/%s 在白名单中，跳过漏洞扫描", w.IP, w.Domain))
 		} else if vulnOn {
-			// 漏洞扫描执行（勾选即扫；未勾选但项目存在勾选漏洞扫描的任务时同样执行）：
-			// 新 Web 资产提交官方 nuclei 引擎（发现即扫），规则库在下方统一执行
+			// 新 Web 资产提交官方 nuclei 引擎（发现即扫）
 			e.SubmitNucleiScan(task.ID, task.ProjectID, w.URL)
 		}
-		// 项目无任何勾选漏洞扫描的任务且本任务未勾选：不触发漏洞扫描
+		// 本任务未勾选漏洞扫描：不触发漏洞扫描（任务独立，项目内其他任务的勾选不影响）
 	}
 
 	// Web 探测明细（新发现/更新均记录，含状态码、标题与指纹，镜像到控制台）
@@ -640,31 +870,17 @@ func (e *Engine) detectWeb(task *model.ScanTask, webURL, ip string, timeoutSec i
 		e.store.LogTask(task.ID, "info", fmt.Sprintf("资产 %s/%s 在白名单中，跳过漏洞扫描", w.IP, w.Domain))
 		return
 	}
-	// 风险检测（非破坏性）：仅随漏洞扫描执行（任务勾选或项目意图）；
-	// WIH 敏感信息检测归属弱点管理，统一在 runWeaknessScan 内随全站爬取执行
-	// （覆盖每个爬取页面与全站发现的每个 JS 文件）
-	if task.Mode != "quick" {
-		if vulnOn {
-			riskCtx := plugins.RiskContext{
-				Web: w, IP: w.IP, Body: truncate(fpBody, 100000), Headers: w.Headers,
-				Client: newDoer(timeoutSec, webURL),
-			}
-			for _, rs := range plugins.AllRiskScanners() {
-				for _, vr := range rs.Scan(riskCtx) {
-					e.saveVuln(task, vr, w)
-				}
-			}
-		}
+	// H1 发现与检测分离：主任务（真实 ID）不再在发现路径同步执行全站弱/漏爬取——
+	// 此前探测/IP 流水线每个发现站点都在主流程里串行全站爬取（大站可达数小时），
+	// 阻塞端口扫描与泄露阶段。统一交由任务末尾的补扫执行（weakness 为站点级 3 并发，
+	// 存量与新发现站点全覆盖）；autoscan 实时扫描器（合成任务 ID=0，单站即时语义）保持内联。
+	if task.ID == 0 && task.Mode != "quick" {
 		// 弱点管理：链接爬取（暗链/坏链/敏感字）+ 敏感信息检测（页面/JS）
 		if phaseOn(task, "weakness") {
 			e.runWeaknessScan(task, w, timeoutSec)
 			e.markAssetScanned(task.ID, "weak", w.URL)
 		}
-		// 执行漏洞规则库（nuclei/xray/afrog PoC，全部漏洞扫描）——条件同上（任务勾选或项目意图）
-		if vulnOn {
-			e.runVulnRules(task, w)
-			e.markAssetScanned(task.ID, "vuln", w.URL)
-		}
+		// 漏洞扫描统一提交 nuclei 官方引擎（上方 isNew 块），内置自研执行器已移除
 	}
 
 	// 深度模式：URL / API 发现（从首页提取链接）
@@ -696,6 +912,10 @@ func (e *Engine) bruteSubdomains(task *model.ScanTask, domain string, ips []stri
 		if store.FPAssetIgnored(task.FPIgnores, "domain", r.Subdomain) {
 			continue
 		}
+		// 资产范围配置：非空时范围外子域名不入库（其解析 IP 同样不落）
+		if !store.InAssetScope(task.ScopeIncludes, "domain", r.Subdomain) {
+			continue
+		}
 		isNew, err := e.store.UpsertDomain(model.AssetDomain{
 			ProjectID: task.ProjectID, Domain: r.Subdomain, CNAME: r.CNAME, IP: r.IP, Source: "subdomain-brute",
 		})
@@ -707,6 +927,10 @@ func (e *Engine) bruteSubdomains(task *model.ScanTask, domain string, ips []stri
 		ips = appendIfNew(ips, r.IP)
 		if len(ips) > before {
 			newIPs++
+			// 误报资产配置：解析 IP 命中误报网段（如共享 CDN 段）不落 IP 资产
+			if store.FPAssetIgnored(task.FPIgnores, "ip", r.IP) {
+				continue
+			}
 			isNewIP, _ := e.store.UpsertIP(model.AssetIP{ProjectID: task.ProjectID, IP: r.IP, Source: "subdomain-brute"})
 			if isNewIP {
 				e.store.AddChange(model.AssetChange{ProjectID: task.ProjectID, TaskID: task.ID, AssetType: "ip",
@@ -741,7 +965,7 @@ func (e *Engine) certSubdomains(task *model.ScanTask, domain string, ips []strin
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			it := item{sub: s}
+			it := item{sub: strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")} // CT 记录身份偶发携带 DNS 根点，归一后再入库
 			for _, r := range plugins.AllResolvers() {
 				if v, cn, err := r.Resolve(s); err == nil && v != "" {
 					it.ip, it.cname = v, cn
@@ -761,29 +985,46 @@ func (e *Engine) certSubdomains(task *model.ScanTask, domain string, ips []strin
 			return ips, resolved // 任务已取消：跳过剩余入库
 		default:
 		}
+		// 域名维度 IP 形态占位：证书/子域收集偶发返回裸 IP——归 IP 维度，域名表不收
+		if store.IsIPStr(it.sub) {
+			if it.ip == "" {
+				it.ip = it.sub
+			}
+			it.sub = ""
+		}
 		if store.FPAssetIgnored(task.FPIgnores, "domain", it.sub) {
 			continue
 		}
-		if it.ip != "" && store.DomainMatchesApex(it.sub, apexRootsOf(task)) {
-			resolved = append(resolved, it.sub)
-			isNew, err := e.store.UpsertDomain(model.AssetDomain{
-				ProjectID: task.ProjectID, Domain: it.sub, CNAME: it.cname, IP: it.ip, Source: "crt-cert",
-			})
-			if err == nil && isNew {
-				e.store.AddChange(model.AssetChange{ProjectID: task.ProjectID, TaskID: task.ID, AssetType: "domain",
-					Asset: it.sub, Change: "add", Detail: "证书透明度(crt.name)发现 " + it.ip})
+		// 资产范围配置：非空时范围外子域名不入库
+		if !store.InAssetScope(task.ScopeIncludes, "domain", it.sub) {
+			continue
+		}
+		if it.ip != "" && (it.sub == "" || store.DomainMatchesApex(it.sub, apexRootsOf(task))) {
+			if it.sub != "" {
+				resolved = append(resolved, it.sub)
+				isNew, err := e.store.UpsertDomain(model.AssetDomain{
+					ProjectID: task.ProjectID, Domain: it.sub, CNAME: it.cname, IP: it.ip, Source: "crt-cert",
+				})
+				if err == nil && isNew {
+					e.store.AddChange(model.AssetChange{ProjectID: task.ProjectID, TaskID: task.ID, AssetType: "domain",
+						Asset: it.sub, Change: "add", Detail: "证书透明度(crt.name)发现 " + it.ip})
+				}
 			}
 			before := len(ips)
 			ips = appendIfNew(ips, it.ip)
 			if len(ips) > before {
 				newIPs++
+				// 误报资产配置：解析 IP 命中误报网段不落 IP 资产
+				if store.FPAssetIgnored(task.FPIgnores, "ip", it.ip) {
+					continue
+				}
 				isNewIP, _ := e.store.UpsertIP(model.AssetIP{ProjectID: task.ProjectID, IP: it.ip, Source: "crt-cert"})
 				if isNewIP {
 					e.store.AddChange(model.AssetChange{ProjectID: task.ProjectID, TaskID: task.ID, AssetType: "ip",
 						Asset: it.ip, Change: "add", Detail: "证书透明度子域解析"})
 				}
 			}
-		} else if store.DomainMatchesApex(it.sub, apexRootsOf(task)) {
+		} else if it.sub != "" && store.DomainMatchesApex(it.sub, apexRootsOf(task)) {
 			// 未解析到 IP：仅登记域名（INSERT OR IGNORE，避免空值覆盖已有 cname/ip）；同样过一致性校验
 			if res, err := e.store.Exec(`INSERT OR IGNORE INTO asset_domains(project_id,domain,source) VALUES(?,?,?)`,
 				task.ProjectID, it.sub, "crt-cert"); err == nil {
@@ -961,8 +1202,191 @@ func isWebPort(port int, service string) bool {
 	return false
 }
 
-// spaceMapping 空间测绘：对所有 IP 与域名目标查询已启用的测绘数据源并导入结果，返回扩展后的 IP 列表
-func (e *Engine) spaceMapping(task *model.ScanTask, ips, domains []string) []string {
+// orgAssetCollect 公司名称 → 互联网资产收集，双通道：
+//  1. 空间测绘组织维度（FOFA org=/title=、Quake、Shodan、0.zone）——需配置引擎 Key；
+//  2. 通用搜索引擎（Bing，DuckDuckGo 兜底）——无需 Key，测绘未启用/无收录时仍能
+//     拿到公司官网等公开入口的域名与 URL
+//
+// 两路结果统一走存活探测与入库过滤（误报配置/一致性校验），发现的 IP/域名并入本轮目标。
+// mapped 返回通道③已做过测绘精确查询的域名集合（调用方转交 spaceMapping 跳过，防重复查询）
+func (e *Engine) orgAssetCollect(task *model.ScanTask, orgs []string, ips, domains []string, mapped map[string]bool) ([]string, []string) {
+	for _, org := range orgs {
+		select {
+		case <-runCancel(e, task.ID):
+			return ips, domains
+		default:
+		}
+		// 公司名 → 空间测绘组织维度查询通道：系统设置可停用（org_query_disable）。
+		// 停用后公司资产收集仅走搜索引擎通道——组织关联查询常把共享 IP 上的无关
+		// 租户资产一并带回（同 IP 多主体域名）
+		var recs []mapper.Record
+		errs := map[string]string{}
+		if mapper.Current().OrgQueryDisable {
+			e.store.LogTask(task.ID, "info", "公司资产收集 "+org+"：组织维度测绘查询已停用（系统设置→空间测绘），仅走搜索引擎采集")
+		} else {
+			recs, errs = mapper.QueryAllOrg(org)
+			if len(recs) == 0 && len(errs) == 0 && !mapper.Current().Enabled {
+				e.store.LogTask(task.ID, "info", "公司资产收集 "+org+"：空间测绘未启用（可在 系统设置→空间测绘 中开启），改用搜索引擎采集")
+			}
+		}
+		mapCount := len(recs)
+		// 搜索引擎补充采集（无需 Key；无测绘结果时为主通道）
+		srecs, serrs := mapper.SearchOrgCollect(org)
+		if len(srecs) > 0 {
+			e.store.LogTask(task.ID, "info", fmt.Sprintf("公司资产收集 %s：搜索引擎采集 %d 条（域名 %d / URL %d）",
+				org, len(srecs), countDomains(srecs), countURLs(srecs)))
+		}
+		for name, err := range serrs {
+			e.store.LogTask(task.ID, "warn", "搜索引擎 "+name+" 查询 "+org+" 失败: "+err)
+		}
+		// ICP 备案校验门禁：搜索采集域名按主域查询 0.zone 备案主体（company 数组），
+		// 与任务公司名比对一致才入库并进入测绘关联。默认强匹配（归一化全等），
+		// 系统设置可勾选宽松包含（附属机构/上级单位子串命中也入库）；明确不一致或
+		// 无备案记录丢弃（不入库不测绘）；查询失败放行保可用。按主域缓存判定
+		if !mapper.Current().IcpCheckDisable && len(srecs) > 0 {
+			cfg := mapper.Current()
+			verdictByRoot := map[string]bool{}
+			dropped, failed := []string{}, []string{}
+			sKeep := make([]mapper.Record, 0, len(srecs))
+			for _, r := range srecs {
+				root := mapper.ApexRootOf(r.Domain)
+				if root == "" {
+					sKeep = append(sKeep, r) // 无域名维度的 URL 记录：交由后续入库过滤把关
+					continue
+				}
+				v, ok := verdictByRoot[root]
+				if !ok {
+					var name string
+					var icpErr error
+					v, name, icpErr = mapper.ICPCheckDomain(cfg, root, orgs, cfg.IcpLooseMatch)
+					verdictByRoot[root] = v
+					if icpErr != nil {
+						failed = append(failed, root+"（"+icpErr.Error()+"）") // 查询失败放行
+					} else if !v {
+						dropped = append(dropped, root+"（"+name+"）")
+					}
+				}
+				if v {
+					sKeep = append(sKeep, r)
+				}
+			}
+			if len(dropped) > 0 {
+				e.store.LogTask(task.ID, "warn", fmt.Sprintf("搜索引擎域名 ICP 备案校验：丢弃 %d 个主域（备案主体与公司名不一致/无备案，不入库不测绘）：%s",
+					len(dropped), strings.Join(dropped, ", ")))
+			}
+			if len(failed) > 0 {
+				e.store.LogTask(task.ID, "warn", fmt.Sprintf("搜索引擎域名 ICP 备案校验：%d 个主域查询失败放行：%s",
+					len(failed), strings.Join(failed, ", ")))
+			}
+			srecs = sKeep
+		}
+		recs = append(recs, srecs...)
+		// 通道③：搜索引擎采集到的公司相关域名 → 空间测绘引擎精确查询（按域名/IP
+		// 关联资产，非组织维度关联，不带回共享 IP 租户）。系统设置可停用
+		//（search_map_disable）。已查询域名回传调用方，spaceMapping 跳过避免重复消耗配额
+		if !mapper.Current().SearchMapDisable {
+			mdomains := []string{}
+			mseen := map[string]bool{}
+			for _, r := range srecs {
+				for _, h := range []string{r.Domain, hostOfRecordURL(r.URL)} {
+					h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+					if h == "" || mseen[h] || store.IsIPStr(h) {
+						continue
+					}
+					mseen[h] = true
+					mdomains = append(mdomains, h)
+				}
+			}
+			if len(mdomains) > 0 {
+				e.store.LogTask(task.ID, "info", fmt.Sprintf("公司资产收集 %s：搜索引擎域名 %d 个带入空间测绘引擎精确查询…", org, len(mdomains)))
+				mtotal := 0
+				for _, d := range mdomains {
+					select {
+					case <-runCancel(e, task.ID):
+						return ips, domains
+					default:
+					}
+					drecs, derrs := mapper.QueryAll(d)
+					mtotal += len(drecs)
+					for name, err := range derrs {
+						e.store.LogTask(task.ID, "warn", "测绘引擎 "+name+" 精确查询 "+d+" 失败: "+err)
+					}
+					recs = append(recs, drecs...)
+				}
+				e.store.LogTask(task.ID, "info", fmt.Sprintf("公司资产收集 %s：搜索引擎域名测绘关联完成，获得 %d 条记录（与搜索结果合并入库）", org, mtotal))
+			}
+			for _, d := range mdomains {
+				mapped[d] = true
+			}
+		}
+		if len(recs) == 0 {
+			e.store.LogTask(task.ID, "warn", "公司资产收集 "+org+"：测绘与搜索引擎均未获得资产")
+			continue
+		}
+		alive, dead := mapper.VerifyAlive(recs, maxInt(task.TimeoutSec, 3), 32)
+		// roots 传 nil：公司名维度发现的域名根不受限（同根校验仅约束域名类任务目标）
+		nip, nd, np, nw, gate := mapper.ImportWithGate(e.store, task.ProjectID, task.ID, alive, nil, task.FPIgnores, task.FPServers, task.FPTechs, task.ScopeIncludes)
+		e.store.LogTask(task.ID, "info", fmt.Sprintf("公司资产收集 %s：测绘 %d 条 + 搜索引擎 %d 条，存活 %d 条（失效 %d 条未入库）；入库新增 IP %d / 域名 %d / 端口 %d / Web %d",
+			org, mapCount, len(srecs), len(alive), dead, nip, nd, np, nw))
+		for name, err := range errs {
+			e.store.LogTask(task.ID, "warn", "公司资产收集引擎 "+name+" 查询 "+org+" 失败: "+err)
+		}
+		// 共享 IP 门禁联动：判定为共享/多租户的 IP 及其租户域名不并入后续流水线
+		//（子域爆破/证书收集/端口扫描会白白消耗配额，且可能经其他来源再次入库）
+		for _, r := range recs {
+			if r.IP != "" && !gate.SharedIPs[r.IP] {
+				ips = appendIfNew(ips, r.IP)
+			}
+			if r.Domain != "" {
+				host := strings.ToLower(r.Domain)
+				if gate.SharedIPs[r.IP] {
+					continue // 租户域名不进流水线
+				}
+				domains = appendIfNew(domains, host)
+			}
+		}
+	}
+	return ips, domains
+}
+
+func countDomains(recs []mapper.Record) int {
+	n, seen := 0, map[string]bool{}
+	for _, r := range recs {
+		if r.Domain != "" && !seen[r.Domain] {
+			seen[r.Domain] = true
+			n++
+		}
+	}
+	return n
+}
+
+// hostOfRecordURL 取记录 URL 的 host（小写、去端口），搜索引擎域名测绘关联去重用
+func hostOfRecordURL(u string) string {
+	u = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(u), "http://"), "https://")
+	if i := strings.IndexAny(u, "/?#"); i > 0 {
+		u = u[:i]
+	}
+	if i := strings.LastIndex(u, ":"); i > 0 {
+		if _, err := strconv.Atoi(u[i+1:]); err == nil {
+			u = u[:i] // 去端口
+		}
+	}
+	return strings.ToLower(u)
+}
+
+func countURLs(recs []mapper.Record) int {
+	n := 0
+	for _, r := range recs {
+		if r.URL != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// spaceMapping 空间测绘：对所有 IP 与域名目标查询已启用的测绘数据源并导入结果，返回扩展后的 IP 列表。
+// skip 为已做过测绘精确查询的目标（通道③搜索引擎域名），跳过防重复消耗配额
+func (e *Engine) spaceMapping(task *model.ScanTask, ips, domains []string, skip map[string]bool) []string {
 	cfg := mapper.Current()
 	if !cfg.Enabled {
 		e.store.LogTask(task.ID, "info", "空间测绘未启用（可在 系统设置→空间测绘 中开启）")
@@ -970,6 +1394,9 @@ func (e *Engine) spaceMapping(task *model.ScanTask, ips, domains []string) []str
 	}
 	targets := append(append([]string{}, ips...), domains...)
 	for _, t := range targets {
+		if skip[t] {
+			continue
+		}
 		select {
 		case <-runCancel(e, task.ID):
 			return ips
@@ -978,15 +1405,16 @@ func (e *Engine) spaceMapping(task *model.ScanTask, ips, domains []string) []str
 		recs, errs := mapper.QueryAll(t)
 		// 测绘资产先做存活性探测，仅存活的入库（测绘引擎索引可能含已失效的历史资产）
 		alive, dead := mapper.VerifyAlive(recs, maxInt(task.TimeoutSec, 3), 32)
-		nip, nd, np, nw := mapper.Import(e.store, task.ProjectID, task.ID, alive, apexRootsOf(task), task.FPIgnores, task.FPServers, task.FPTechs)
+		nip, nd, np, nw, gate := mapper.ImportWithGate(e.store, task.ProjectID, task.ID, alive, apexRootsOf(task), task.FPIgnores, task.FPServers, task.FPTechs, task.ScopeIncludes)
 		e.store.LogTask(task.ID, "info", fmt.Sprintf("空间测绘 %s：获得 %d 条记录，存活 %d 条（失效 %d 条未入库）；入库新增 IP %d / 域名 %d / 端口 %d / Web %d",
 			t, len(recs), len(alive), dead, nip, nd, np, nw))
 		for name, err := range errs {
 			e.store.LogTask(task.ID, "warn", "测绘引擎 "+name+" 查询 "+t+" 失败: "+err)
 		}
-		// 测绘发现的 IP 纳入后续本地扫描验证
+		// 测绘发现的 IP 纳入后续本地扫描验证（共享 IP 门禁命中的不并入——端口扫描
+		// 与 Web 探测对共享多租户 IP 无区分价值，且会放大流量）
 		for _, r := range recs {
-			if r.IP != "" {
+			if r.IP != "" && !gate.SharedIPs[r.IP] {
 				ips = appendIfNew(ips, r.IP)
 			}
 		}
@@ -1016,13 +1444,38 @@ func runCanceled(e *Engine, taskID int64) bool {
 
 // finishCanceled 以取消态收尾任务（各阶段检测到取消时统一调用）
 func (e *Engine) finishCanceled(taskID int64) {
-	e.store.UpdateTask(taskID, map[string]any{"status": "canceled", "progress": 0, "ended_at": store.NowLocal()})
+	// 防覆盖：收尾期间用户可能已"重启"（cancel+requeue 为 pending）——本轮退出不得
+	// 把排队中的新执行打回 canceled（条件更新：仍为本轮取消态才写）
+	e.store.Exec(`UPDATE scan_tasks SET status='canceled', progress=0, ended_at=? WHERE id=? AND status!='pending'`,
+		store.NowLocal(), taskID)
 	e.store.LogTask(taskID, "info", "任务结束: canceled")
+}
+
+// assetScanKey 弱点/漏洞内联扫描去重键：host[:非默认端口]。
+// 同一站点会以多种 URL 形态到达内联扫描链（目标探测 https 入口、http 变体经跳转归一、
+// 补扫列表的 CanonicalURL 根斜杠形态）——按原始字符串判重会失配，导致同一站点被重复爬取
+//（曾致一次性弱点任务对同站重复全站爬取 3 小时）。全站爬取按同站内链 BFS，入口 scheme
+// 与根斜杠不改变爬取范围，统一按 host 收敛；非默认端口保留（同 host 不同端口是不同站点）。
+func assetScanKey(phase, asset string) string {
+	if phase != "weak" && phase != "vuln" {
+		return asset // 端口扫描等按 IP 判重，保持原键
+	}
+	s := store.CanonicalURL(asset)
+	i := strings.Index(s, "://")
+	if i <= 0 {
+		return asset // 非绝对 URL（合成中间态）保持原键
+	}
+	rest := strings.TrimSuffix(s[i+3:], "/")
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		rest = rest[:j]
+	}
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSuffix(rest, ":80"), ":443"))
 }
 
 // markAssetScanned 标记本轮任务已对资产（Web URL / IP）内联执行过某阶段检测，
 // 供独立阶段补扫去重（避免 collect 关闭时同任务内重复扫描）
 func (e *Engine) markAssetScanned(taskID int64, phase, asset string) {
+	asset = assetScanKey(phase, asset)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if r, ok := e.running[taskID]; ok && r.scanned != nil {
@@ -1034,6 +1487,7 @@ func (e *Engine) markAssetScanned(taskID int64, phase, asset string) {
 
 // assetScanned 查询标记（任务不在运行态视为未标记）
 func (e *Engine) assetScanned(taskID int64, phase, asset string) bool {
+	asset = assetScanKey(phase, asset)
 	e.mu.Lock()
 	r, ok := e.running[taskID]
 	e.mu.Unlock()
@@ -1109,67 +1563,9 @@ func Whitelisted(items []string, ip, domain string) bool {
 	return false
 }
 
-// runVulnRules 执行漏洞规则库中启用的 PoC 规则（限额 + 严重度优先）
-func (e *Engine) runVulnRules(task *model.ScanTask, w *plugins.WebResult) {
-	st := vulnrule.DefaultSettings()
-	if saved, _ := e.store.GetSetting("vuln_rule_settings"); saved != "" {
-		json.Unmarshal([]byte(saved), &st)
-	}
-	if !st.EnabledInScan {
-		return
-	}
-	rules := e.store.EnabledRulesForScan(st.MaxPerTarget)
-	// nuclei 源规则由官方引擎在任务级批量阶段执行（本内联阶段跳过，避免双重执行与自研执行器误报）
-	filtered := make([]vulnrule.Rule, 0, len(rules))
-	for _, r := range rules {
-		if r.Source != "nuclei" {
-			filtered = append(filtered, r)
-		}
-	}
-	rules = filtered
-	if len(rules) == 0 {
-		return
-	}
-	if st.MaxPerTarget > 0 {
-		e.store.LogTask(task.ID, "info", fmt.Sprintf("规则库已加载 %d 条规则（限额 %d）", len(rules), st.MaxPerTarget))
-	} else {
-		e.store.LogTask(task.ID, "info", fmt.Sprintf("规则库已加载全部 %d 条规则", len(rules)))
-	}
-	matched := 0
-	for i := range rules {
-		select {
-		case <-runCancel(e, task.ID):
-			return
-		default:
-		}
-		if i > 0 && i%1000 == 0 {
-			e.store.LogTask(task.ID, "info", fmt.Sprintf("规则执行进度 %d/%d（已检出 %d）", i, len(rules), matched))
-		}
-		res := vulnrule.Run(&rules[i], w.URL, task.TimeoutSec)
-		if res.Err != "" {
-			continue
-		}
-		if res.Matched {
-			matched++
-			e.saveVuln(task, plugins.VulnResult{
-				VulnID:      rules[i].RuleID,
-				Name:        orDefaultStr(rules[i].Name, rules[i].RuleID),
-				Severity:    rules[i].Severity,
-				Description: rules[i].Description,
-				Solution:    "参考规则修复建议: " + rules[i].RuleID,
-				Evidence:    res.Evidence,
-				Request:     res.Request,
-				Response:    res.Response,
-				Component:   "规则库(" + rules[i].Source + ")",
-				Scanner:     "rule:" + rules[i].Source,
-			}, w)
-		}
-	}
-	if matched > 0 {
-		e.store.LogTask(task.ID, "info", fmt.Sprintf("规则库检出 %d 个漏洞 (%s)", matched, w.URL))
-	}
-}
-
+// runVulnRules 已移除：内置规则库（自研轻量匹配，xray/afrog 源规则的自研执行器）
+// 不再参与漏洞扫描——漏洞扫描统一提交 nuclei 官方引擎（任务 vulnscan 阶段补扫 +
+// autoscan 实时通道两条路径）。规则库仍支持查看/管理/单规则测试
 func (e *Engine) saveVuln(task *model.ScanTask, vr plugins.VulnResult, w *plugins.WebResult) {
 	v := model.Vulnerability{
 		ProjectID: task.ProjectID, VulnID: vr.VulnID, Name: vr.Name, Severity: vr.Severity,
@@ -1183,12 +1579,12 @@ func (e *Engine) saveVuln(task *model.ScanTask, vr plugins.VulnResult, w *plugin
 		e.store.LogTask(task.ID, "info", fmt.Sprintf("检出漏洞 [%s] %s %s", vr.Severity, vr.Name, w.URL))
 		e.store.AddChange(model.AssetChange{ProjectID: task.ProjectID, TaskID: task.ID, AssetType: "vuln",
 			Asset: fmt.Sprintf("%s@%s", vr.VulnID, w.URL), Change: "add", Detail: vr.Name + " [" + vr.Severity + "]"})
-		// 实时 AI 研判：新增漏洞即入队异步分析（等级过滤与开关在出队时判断）
-		e.SubmitAIAnalyze(id, ai.VulnContext{
+		// 实时 AI 研判：新增漏洞即入队异步分析（等级过滤与开关在出队时判断；受单任务配额限制）
+		e.SubmitAIAnalyzeAuto(id, ai.VulnContext{
 			VulnID: vr.VulnID, Name: vr.Name, Severity: vr.Severity, Description: vr.Description,
 			URL: w.URL, IP: w.IP, Port: w.Port,
 			Evidence: vr.Evidence, Request: vr.Request, Response: vr.Response,
-		})
+		}, task.ID)
 	}
 	events.Publish("vulns")
 }
@@ -1256,6 +1652,10 @@ func (e *Engine) Pause(taskID int64) error {
 	if r == nil {
 		return fmt.Errorf("任务不在运行中，无法暂停")
 	}
+	// 已取消（收尾中）的执行不可暂停：协程退出后状态会永久卡在 paused
+	if r.isCanceled() {
+		return fmt.Errorf("任务正在终止中，无法暂停")
+	}
 	r.pauseBroadcast()
 	return e.store.UpdateTask(taskID, map[string]any{"status": "paused"})
 }
@@ -1266,6 +1666,13 @@ func (e *Engine) Resume(taskID int64) error {
 	r := e.running[taskID]
 	e.mu.Unlock()
 	if r == nil {
+		// 执行协程已不在（暂停期间协程退出）：复位 pending 交调度器重新拉起，
+		// 否则任务永久卡在 paused（pollLoop 只拉起 pending）
+		if t, err := e.store.GetTask(taskID); err == nil && t.Status == "paused" {
+			if err := e.store.RequeueTask(taskID); err == nil {
+				return nil
+			}
+		}
 		return fmt.Errorf("任务不在运行中，无法恢复")
 	}
 	r.resumeBroadcast()
@@ -1279,6 +1686,11 @@ func (e *Engine) Cancel(taskID int64) error {
 	e.mu.Unlock()
 	if r != nil {
 		r.cancelBroadcast()
+	}
+	// 引擎侧联动：主流程已退出（保持运行态等引擎）时 running 缺失，
+	// 经任务级跟踪通道广播取消（中止在跑批次）并清空待完成集合（丢弃未执行提交）
+	if n := e.NucleiStopForTask(taskID); n > 0 {
+		e.store.LogTask(taskID, "info", fmt.Sprintf("任务终止：nuclei 引擎扫描已中止（丢弃未执行站点 %d 个，在跑批次随取消通道中止）", n))
 	}
 	return e.store.UpdateTask(taskID, map[string]any{"status": "canceled", "ended_at": store.NowLocal()})
 }
@@ -1334,6 +1746,16 @@ func (r *taskRun) cancelBroadcast() {
 	case <-r.resume:
 	default:
 		close(r.resume)
+	}
+}
+
+// isCanceled 取消通道是否已广播（执行正在收尾退出）
+func (run *taskRun) isCanceled() bool {
+	select {
+	case <-run.cancel:
+		return true
+	default:
+		return false
 	}
 }
 

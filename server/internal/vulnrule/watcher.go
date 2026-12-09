@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"cysec/internal/model"
 )
 
 // WatcherConfig 监控配置（持久化于 settings 表 key=poc_watcher）
@@ -124,7 +126,7 @@ func watchLoop(root string, upsert func(Rule) (bool, error), onNewRules func([]R
 		// 初始基线：首次启动只建立快照，不触发扫描（存量文件在导入/更新时已处理）
 		prev, _ := snapshotWalk(root)
 		watcherSet("watching_files", len(prev))
-		watcherSet("last_check", time.Now().Format(time.RFC3339))
+		watcherSet("last_check", time.Now().In(model.LocalZone()).Format(time.RFC3339))
 		nextCheck := time.Now()
 		var suppressWalk time.Time
 		for {
@@ -149,7 +151,7 @@ func watchLoop(root string, upsert func(Rule) (bool, error), onNewRules func([]R
 				continue
 			}
 			watcherSet("watching_files", len(curr))
-			watcherSet("last_check", time.Now().Format(time.RFC3339))
+			watcherSet("last_check", time.Now().In(model.LocalZone()).Format(time.RFC3339))
 			if wSuppressLocked() {
 				prev = curr // 抑制期间仅刷新基线
 				continue

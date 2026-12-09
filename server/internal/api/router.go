@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -25,16 +26,19 @@ import (
 	"cysec/internal/model"
 	"cysec/internal/netproxy"
 	"cysec/internal/plugins"
+	"cysec/internal/report"
+
+	"golang.org/x/crypto/bcrypt"
 	"cysec/internal/store"
 	"cysec/internal/subdomain"
 	"cysec/internal/weakness"
-	"cysec/plugins/builtin"
 	"log"
 	"os"
 	"path/filepath"
 
 	"gopkg.in/yaml.v3"
 
+	"cysec/internal/resctrl"
 	"cysec/internal/vulnrule"
 	"cysec/internal/wih"
 
@@ -62,8 +66,10 @@ func NewRouter(st *store.Store, cfg *config.Config, a *auth.Auth, e *engine.Engi
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
+		// img-src 放行 https:：数字资产（公众号/小程序/APP）图标为第三方 CDN 外链（如 mmbiz.qpic.cn），
+		// 详情页直接展示；仅放行图片不放宽脚本/连接，风险限于图片侧信道
 		h.Set("Content-Security-Policy",
-			"default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+			"default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<20)
 		c.Next()
 	})
@@ -78,25 +84,33 @@ func NewRouter(st *store.Store, cfg *config.Config, a *auth.Auth, e *engine.Engi
 	// 引擎写路径发布 assets/vulns/weaknesses/tasks 主题，前端事件驱动刷新
 	authed.GET("/events", api.sseEvents)
 
-	// 项目
-	authed.POST("/projects", a.Middleware("admin"), api.createProject)
+	// 项目（操作员可建/删项目；审计员只读）
+	authed.POST("/projects", a.Middleware("admin", "operator"), api.createProject)
 	authed.GET("/projects", api.listProjects)
-	authed.DELETE("/projects/:id", a.Middleware("admin"), api.deleteProject)
+	authed.DELETE("/projects/:id", a.Middleware("admin", "operator"), api.deleteProject)
 
-	// 资产导入（IP/Domain/URL，自动去重）
-	authed.POST("/assets", a.Middleware("admin", "auditor"), api.importAssets)
+	// 资产导入（IP/Domain/URL，自动去重；导入入口在系统设置——admin 专属）
+	authed.POST("/assets", a.Middleware("admin"), api.importAssets)
 	authed.GET("/assets", api.listAssets)
 	// 证书透明度即时收集（只读，不入库；导入复用 POST /api/assets type=domain）
 	authed.GET("/subdomains/ct", api.ctCollect)
-	authed.GET("/fp-assets", api.getFPAssets)
-	authed.PUT("/fp-assets", a.Middleware("admin", "auditor"), api.setFPAssets)
-	authed.GET("/fp-servers", api.getFPServers)
-	authed.PUT("/fp-servers", a.Middleware("admin", "auditor"), api.setFPServers)
-	authed.GET("/fp-techs", api.getFPTechs)
-	authed.PUT("/fp-techs", a.Middleware("admin", "auditor"), api.setFPTechs)
+	// 误报过滤/资产范围（系统设置卡片维护——admin 专属）
+	authed.GET("/fp-assets", a.Middleware("admin"), api.getFPAssets)
+	authed.PUT("/fp-assets", a.Middleware("admin"), api.setFPAssets)
+	authed.GET("/fp-servers", a.Middleware("admin"), api.getFPServers)
+	authed.PUT("/fp-servers", a.Middleware("admin"), api.setFPServers)
+	authed.GET("/fp-techs", a.Middleware("admin"), api.getFPTechs)
+	authed.PUT("/fp-techs", a.Middleware("admin"), api.setFPTechs)
+	authed.GET("/scope-assets", a.Middleware("admin"), api.getScopeAssets)
+	authed.PUT("/scope-assets", a.Middleware("admin"), api.setScopeAssets)
 	authed.GET("/assets/ip/:ip", api.ipDetail)
-	authed.DELETE("/assets/:type/:id", a.Middleware("admin"), api.deleteAsset)
-	authed.DELETE("/assets/:type", a.Middleware("admin"), api.clearAssets)
+	authed.DELETE("/assets/:type/:id", a.Middleware("admin", "operator"), api.deleteAsset)
+	authed.DELETE("/assets/:type", a.Middleware("admin", "operator"), api.clearAssets)
+	// 项目级已删除 Web 资产（删除即拉黑：不再采集入库；可查看/恢复采集）
+	authed.GET("/assets/deleted", api.listDeletedWebs)
+	authed.POST("/assets/deleted", a.Middleware("admin", "operator"), api.addDeletedAsset)
+	authed.DELETE("/assets/deleted/:id", a.Middleware("admin", "operator"), api.restoreDeletedWeb)
+	authed.DELETE("/assets/deleted", a.Middleware("admin", "operator"), api.clearDeletedWebs)
 
 	// 资产列表 API
 	authed.GET("/ips", api.listIPs)
@@ -105,98 +119,138 @@ func NewRouter(st *store.Store, cfg *config.Config, a *auth.Auth, e *engine.Engi
 	authed.GET("/services", api.listServices)
 	authed.GET("/urls", api.listURLs)
 	authed.GET("/webs", api.listWebs)
+	// 数字资产（小程序/公众号/APP：人工登记，无法扫描发现；删除/清空复用 /assets/:type 通道）
+	authed.GET("/digitals", api.listDigitals)
+	authed.POST("/digitals", a.Middleware("admin", "operator"), api.createDigital)
+	authed.PUT("/digitals/:id", a.Middleware("admin", "operator"), api.updateDigital)
 
-	// 漏洞
+	// 漏洞（审计员只读：标记/删除/AI 研判为 admin+operator）
 	authed.GET("/vulnerabilities", api.listVulns)
 	authed.GET("/vulnerabilities/:id", api.getVulnDetail)
-	authed.PUT("/vulnerabilities/:id/mark", a.Middleware("admin", "auditor"), api.markVuln)
-	authed.DELETE("/vulnerabilities/:id", a.Middleware("admin", "auditor"), api.deleteVuln)
-	authed.DELETE("/vulnerabilities", a.Middleware("admin"), api.clearVulns)
-	authed.POST("/vulnerabilities/:id/ai-analyze", a.Middleware("admin", "auditor"), api.aiAnalyzeVuln)
-	authed.POST("/vulnerabilities/ai-analyze-all", a.Middleware("admin", "auditor"), api.aiAnalyzeAll)
+	authed.PUT("/vulnerabilities/:id/mark", a.Middleware("admin", "operator"), api.markVuln)
+	authed.DELETE("/vulnerabilities/:id", a.Middleware("admin", "operator"), api.deleteVuln)
+	authed.DELETE("/vulnerabilities", a.Middleware("admin", "operator"), api.clearVulns)
+	authed.POST("/vulnerabilities/:id/ai-analyze", a.Middleware("admin", "operator"), api.aiAnalyzeVuln)
+	authed.POST("/vulnerabilities/ai-analyze-all", a.Middleware("admin", "operator"), api.aiAnalyzeAll)
 	authed.POST("/system/ai/models", a.Middleware("admin"), api.aiListModels)
 
-	// 任务
-	authed.POST("/tasks", a.Middleware("admin", "auditor"), api.createTask)
+	// 任务（审计员只读：创建/编辑/暂停/恢复/取消/删除/重启为 admin+operator）
+	authed.POST("/tasks", a.Middleware("admin", "operator"), api.createTask)
 	authed.GET("/tasks", api.listTasks)
 	authed.GET("/tasks/:id", api.getTask)
-	authed.PUT("/tasks/:id", a.Middleware("admin", "auditor"), api.updateTask)
+	authed.PUT("/tasks/:id", a.Middleware("admin", "operator"), api.updateTask)
 	authed.GET("/tasks/:id/logs", api.taskLogs)
-	authed.POST("/tasks/:id/pause", a.Middleware("admin", "auditor"), api.pauseTask)
-	authed.POST("/tasks/:id/resume", a.Middleware("admin", "auditor"), api.resumeTask)
-	authed.POST("/tasks/:id/cancel", a.Middleware("admin", "auditor"), api.cancelTask)
-	authed.DELETE("/tasks/:id", a.Middleware("admin", "auditor"), api.deleteTask)
-	authed.POST("/tasks/:id/run", a.Middleware("admin", "auditor"), api.runTask)
+	authed.POST("/tasks/:id/pause", a.Middleware("admin", "operator"), api.pauseTask)
+	authed.POST("/tasks/:id/resume", a.Middleware("admin", "operator"), api.resumeTask)
+	authed.POST("/tasks/:id/cancel", a.Middleware("admin", "operator"), api.cancelTask)
+	authed.DELETE("/tasks/:id", a.Middleware("admin", "operator"), api.deleteTask)
+	authed.POST("/tasks/:id/run", a.Middleware("admin", "operator"), api.runTask)
 
-	// 统计 / 搜索 / 变化 / 报告导出
+	// 统计 / 搜索 / 变化 / 报告导出（只读，全部角色可用）
 	authed.GET("/stats", api.stats)
 	authed.GET("/search", api.search)
 	authed.GET("/changes", api.changes)
 	authed.GET("/reports", api.reports)
+	// 项目级报告导出：Excel（每类检测一个 Sheet）/ Word（互联网资产测绘报告模板）
+	authed.GET("/report/export", api.reportExport)
 	authed.GET("/export", api.export)
 
-	// 系统管理
-	authed.GET("/system/plugins", api.plugins)
-	authed.GET("/system/ai", api.getAIConfig)
+	// 系统管理：设置类读写全部 admin 专属（操作员/审计员无法查看或操作系统设置）
+	authed.GET("/system/plugins", a.Middleware("admin"), api.plugins)
+	authed.GET("/system/ai", a.Middleware("admin"), api.getAIConfig)
+	// AI 研判队列状态：界面"AI 全部研判"转圈指示轮询（pending 含处理中，draining=全量
+	// 研判进行中——分批间隙 pending 可能短暂为 0，以 draining 为准保持转圈）
+	authed.GET("/system/ai/queue", func(c *gin.Context) {
+		c.JSON(200, gin.H{"pending": engine.AIPendingCount(), "draining": engine.AIDraining()})
+	})
+	// 停止进行中的全量研判
+	authed.POST("/system/ai/queue/stop", a.Middleware("admin"), func(c *gin.Context) {
+		engine.StopAIDrainAll()
+		c.JSON(200, gin.H{"ok": true})
+	})
 	authed.PUT("/system/ai", a.Middleware("admin"), api.setAIConfig)
-	authed.GET("/system/whitelist", api.getWhitelist)
+	authed.GET("/system/whitelist", a.Middleware("admin"), api.getWhitelist)
 	authed.PUT("/system/whitelist", a.Middleware("admin"), api.setWhitelist)
-	authed.GET("/system/logs", a.Middleware("admin", "auditor"), api.systemLogs)
+	// 自定义端口范围（任务端口选择「自定义」时使用；系统设置卡片维护——读取开放给任务表单，写入 admin）
+	authed.GET("/system/custom-ports", api.getCustomPorts)
+	authed.PUT("/system/custom-ports", a.Middleware("admin"), api.setCustomPorts)
+	// 端口选项（任务表单勾选时展示：默认端口全集 / 自定义配置 / 全端口数）
+	authed.GET("/system/port-options", api.getPortOptions)
+	// 日志管理菜单三个角色都可查看；清空 admin 专属
+	authed.GET("/system/logs", a.Middleware("admin", "operator", "auditor"), api.systemLogs)
 	authed.DELETE("/system/logs", a.Middleware("admin"), api.clearSystemLogs)
-	authed.GET("/system/proxy", api.getProxy)
+	authed.GET("/system/proxy", a.Middleware("admin"), api.getProxy)
 	authed.PUT("/system/proxy", a.Middleware("admin"), api.setProxy)
 	authed.GET("/system/proxy-health", api.getProxyHealth)
 	authed.PUT("/system/proxy-health", a.Middleware("admin"), api.setProxyHealth)
 	authed.POST("/system/proxy/test", a.Middleware("admin"), api.testProxy)
-	authed.GET("/system/mapping", api.getMapping)
+	authed.GET("/system/mapping", a.Middleware("admin"), api.getMapping)
 	authed.PUT("/system/mapping", a.Middleware("admin"), api.setMapping)
 	authed.POST("/system/mapping/test", a.Middleware("admin"), api.testMapping)
-	authed.POST("/mapping/query", a.Middleware("admin", "auditor"), api.mappingQuery)
-	authed.GET("/vuln-rules", api.listVulnRules)
-	authed.GET("/vuln-rules/stats", api.vulnRuleStats)
+	authed.POST("/mapping/query", a.Middleware("admin"), api.mappingQuery)
+	authed.POST("/mapping/query-org", a.Middleware("admin"), api.mappingQueryOrg)
+	// 代码/文档泄露检测（0.zone query_type=code）：查询预览 + 勾选入库（审计员只读不可检索/入库）
+	authed.POST("/leak/query", a.Middleware("admin", "operator"), api.leakQuery)
+	authed.POST("/leak/import", a.Middleware("admin", "operator"), api.leakImport)
+	// 网盘泄露检测（盘他 panothers.com 聚合搜索，无需 Key）：查询预览 + 勾选入库
+	authed.POST("/pan/query", a.Middleware("admin", "operator"), api.panQuery)
+	authed.POST("/pan/import", a.Middleware("admin", "operator"), api.panImport)
+	authed.POST("/pan/resolve", a.Middleware("admin", "operator"), api.panResolveExisting)
+	authed.GET("/vuln-rules", a.Middleware("admin"), api.listVulnRules)
+	authed.GET("/vuln-rules/stats", a.Middleware("admin"), api.vulnRuleStats)
 	authed.POST("/vuln-rules/import", a.Middleware("admin"), api.importVulnRules)
-	authed.GET("/vuln-rules/settings", api.getVulnRuleSettings)
+	authed.GET("/vuln-rules/settings", a.Middleware("admin"), api.getVulnRuleSettings)
 	authed.PUT("/vuln-rules/settings", a.Middleware("admin"), api.setVulnRuleSettings)
-	authed.GET("/system/leak-paths", api.getLeakPaths)
-	authed.PUT("/system/leak-paths", a.Middleware("admin"), api.setLeakPaths)
+	authed.GET("/system/runtime", a.Middleware("admin"), api.getRuntimeStats)
+	authed.PUT("/system/runtime", a.Middleware("admin"), api.setRuntimeLimits)
 	authed.GET("/weaknesses", api.listWeaknesses)
-	authed.DELETE("/weaknesses/:id", a.Middleware("admin", "auditor"), api.deleteWeakness)
-	authed.DELETE("/weaknesses", a.Middleware("admin", "auditor"), api.clearWeaknesses)
-	authed.GET("/weakness/settings", api.getWeaknessSettings)
+	authed.DELETE("/weaknesses/:id", a.Middleware("admin", "operator"), api.deleteWeakness)
+	authed.DELETE("/weaknesses", a.Middleware("admin", "operator"), api.clearWeaknesses)
+	authed.GET("/weakness/settings", a.Middleware("admin"), api.getWeaknessSettings)
 	authed.PUT("/weakness/settings", a.Middleware("admin"), api.setWeaknessSettings)
 	authed.PUT("/weakness/senssub", a.Middleware("admin"), api.setSensSub)
-	authed.POST("/weakness/senssub/update", a.Middleware("admin", "auditor"), api.updateSensSub)
-	authed.POST("/weakness/senssub/discover", a.Middleware("admin", "auditor"), api.discoverSensSub)
-	authed.GET("/weakness/senssub/words", api.sensSubWords)
-	authed.POST("/weakness/senssub/words", a.Middleware("admin", "auditor"), api.sensSubWordsAdd)
-	authed.DELETE("/weakness/senssub/words", a.Middleware("admin", "auditor"), api.sensSubWordsDel)
+	authed.POST("/weakness/senssub/update", a.Middleware("admin"), api.updateSensSub)
+	authed.POST("/weakness/senssub/discover", a.Middleware("admin"), api.discoverSensSub)
+	authed.GET("/weakness/senssub/words", a.Middleware("admin"), api.sensSubWords)
+	authed.POST("/weakness/senssub/words", a.Middleware("admin"), api.sensSubWordsAdd)
+	authed.DELETE("/weakness/senssub/words", a.Middleware("admin"), api.sensSubWordsDel)
 	authed.POST("/weakness/senssub/words/clear", a.Middleware("admin"), api.sensSubWordsClear)
-	authed.GET("/weakness/senssub/excludes", api.sensSubExcludes)
-	authed.POST("/weakness/senssub/excludes/restore", a.Middleware("admin", "auditor"), api.sensSubExcludesRestore)
-	authed.GET("/system/domain-consistency", api.getDomainConsistency)
+	authed.GET("/weakness/senssub/excludes", a.Middleware("admin"), api.sensSubExcludes)
+	authed.POST("/weakness/senssub/excludes/restore", a.Middleware("admin"), api.sensSubExcludesRestore)
+	authed.GET("/system/domain-consistency", a.Middleware("admin"), api.getDomainConsistency)
 	authed.PUT("/system/domain-consistency", a.Middleware("admin"), api.setDomainConsistency)
 	authed.POST("/system/domain-consistency/cleanup", a.Middleware("admin"), api.cleanupDomains)
-	authed.PUT("/weaknesses/:id/mark", a.Middleware("admin", "auditor"), api.markWeakness)
-	authed.POST("/weaknesses/:id/ai-analyze", a.Middleware("admin", "auditor"), api.aiAnalyzeWeakness)
-	authed.POST("/weaknesses/ai-analyze-all", a.Middleware("admin", "auditor"), api.aiAnalyzeAllWeakness)
-	authed.GET("/vuln-rules/:id", api.getVulnRule)
+	authed.PUT("/weaknesses/:id/mark", a.Middleware("admin", "operator"), api.markWeakness)
+	authed.POST("/weaknesses/:id/ai-analyze", a.Middleware("admin", "operator"), api.aiAnalyzeWeakness)
+	authed.POST("/weaknesses/ai-analyze-all", a.Middleware("admin", "operator"), api.aiAnalyzeAllWeakness)
+	authed.GET("/vuln-rules/:id", a.Middleware("admin"), api.getVulnRule)
 	authed.POST("/vuln-rules/:id/toggle", a.Middleware("admin"), api.toggleVulnRule)
+	// 按风险等级批量启停规则（severities: critical/high/medium/low/info 组合）
+	authed.POST("/vuln-rules/bulk-toggle", a.Middleware("admin"), api.bulkToggleVulnRules)
 	authed.DELETE("/vuln-rules/:id", a.Middleware("admin"), api.deleteVulnRule)
 	authed.DELETE("/vuln-rules", a.Middleware("admin"), api.clearVulnRules)
-	authed.POST("/vuln-rules/:id/test", a.Middleware("admin", "auditor"), api.testVulnRule)
-	authed.GET("/poc-files", api.listPocFiles)
+	authed.POST("/vuln-rules/:id/test", a.Middleware("admin"), api.testVulnRule)
+	authed.GET("/poc-files", a.Middleware("admin"), api.listPocFiles)
 	authed.POST("/poc-files/mkdir", a.Middleware("admin"), api.mkdirPocFiles)
 	authed.POST("/poc-files/save", a.Middleware("admin"), api.savePocFile)
 	authed.DELETE("/poc-files", a.Middleware("admin"), api.deletePocFile)
-	authed.POST("/poc-files/import", a.Middleware("admin", "auditor"), api.importPocFiles)
-	authed.GET("/vuln-rules/sources", api.getRuleSources)
+	authed.POST("/poc-files/import", a.Middleware("admin"), api.importPocFiles)
+	authed.GET("/vuln-rules/sources", a.Middleware("admin"), api.getRuleSources)
 	authed.PUT("/vuln-rules/sources", a.Middleware("admin"), api.setRuleSources)
 	authed.POST("/vuln-rules/sources/update", a.Middleware("admin"), api.updateRuleSources)
-	authed.GET("/vuln-rules/watcher", api.getWatcher)
+	authed.GET("/vuln-rules/watcher", a.Middleware("admin"), api.getWatcher)
 	authed.PUT("/vuln-rules/watcher", a.Middleware("admin"), api.setWatcher)
-	authed.GET("/wih/settings", api.getWihSettings)
+	authed.GET("/wih/settings", a.Middleware("admin"), api.getWihSettings)
 	authed.PUT("/wih/settings", a.Middleware("admin"), api.setWihSettings)
-	authed.POST("/wih/test", a.Middleware("admin", "auditor"), api.testWihScan)
+	authed.POST("/wih/test", a.Middleware("admin"), api.testWihScan)
+	// 用户管理（admin 专属）
+	authed.GET("/users", a.Middleware("admin"), api.listUsers)
+	authed.POST("/users", a.Middleware("admin"), api.createUser)
+	authed.PUT("/users/:username/role", a.Middleware("admin"), api.updateUserRole)
+	authed.PUT("/users/:username/password", a.Middleware("admin"), api.resetUserPassword)
+	authed.DELETE("/users/:username", a.Middleware("admin"), api.deleteUser)
+	// 当前登录用户信息（前端刷新会话后恢复角色态）
+	authed.GET("/auth/me", api.me)
 	authed.POST("/logout", api.logout)
 	authed.POST("/auth/password", api.changePassword)
 
@@ -213,7 +267,7 @@ func (api *API) login(c *gin.Context) {
 	if err != nil {
 		if err == auth.ErrRateLimited {
 			api.store.SystemLog(model.SystemLog{Username: req.Username, Action: "login", ClientIP: c.ClientIP(), Result: "rate_limited"})
-			c.JSON(429, gin.H{"error": "登录尝试过于频繁，请稍后再试"})
+			c.JSON(429, gin.H{"error": "登录尝试过于频繁，约 " + api.auth.RetryAfterText(c.ClientIP(), req.Username) + "后自动解锁"})
 			return
 		}
 		api.store.SystemLog(model.SystemLog{Username: req.Username, Action: "login", ClientIP: c.ClientIP(), Result: "failed"})
@@ -221,7 +275,154 @@ func (api *API) login(c *gin.Context) {
 		return
 	}
 	api.store.SystemLog(model.SystemLog{Username: req.Username, Action: "login", ClientIP: c.ClientIP(), Result: "success"})
-	c.JSON(200, gin.H{"token": token})
+	role, _ := api.store.GetUser(req.Username)
+	r := "viewer"
+	if role != nil {
+		r = role.Role
+	}
+	c.JSON(200, gin.H{"token": token, "username": req.Username, "role": r})
+}
+
+// me 当前登录用户信息（前端刷新会话后恢复角色态）
+func (api *API) me(c *gin.Context) {
+	u, err := api.store.GetUser(c.GetString("username"))
+	if err != nil {
+		c.JSON(401, gin.H{"error": "unauthorized"})
+		return
+	}
+	c.JSON(200, gin.H{"username": u.Username, "role": u.Role})
+}
+
+// ---------- 用户管理（admin 专属） ----------
+
+// listUsers 用户列表（不含口令哈希）
+func (api *API) listUsers(c *gin.Context) {
+	users, err := api.store.ListUsers()
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(200, users)
+}
+
+// createUser 创建用户（角色 admin/operator/auditor/viewer）
+func (api *API) createUser(c *gin.Context) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Role     string `json:"role"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": "参数错误"})
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	if req.Username == "" || len(req.Password) < 6 {
+		c.JSON(400, gin.H{"error": "用户名不能为空且密码至少 6 位"})
+		return
+	}
+	if !auth.ValidRole(req.Role) {
+		c.JSON(400, gin.H{"error": "角色非法（admin/operator/auditor/viewer）"})
+		return
+	}
+	if _, err := api.store.GetUser(req.Username); err == nil {
+		c.JSON(409, gin.H{"error": "用户名已存在"})
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	if err := api.store.CreateUser(&model.User{Username: req.Username, Password: string(hash), Role: req.Role}); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "user_create", Object: req.Username, ClientIP: c.ClientIP(), Result: req.Role})
+	c.JSON(200, gin.H{"ok": true})
+}
+
+// updateUserRole 修改角色（最后一个 admin 不可降级；改角色后吊销该用户全部会话）
+func (api *API) updateUserRole(c *gin.Context) {
+	name := c.Param("username")
+	var req struct {
+		Role string `json:"role"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || !auth.ValidRole(req.Role) {
+		c.JSON(400, gin.H{"error": "角色非法（admin/operator/auditor/viewer）"})
+		return
+	}
+	u, err := api.store.GetUser(name)
+	if err != nil {
+		c.JSON(404, gin.H{"error": "用户不存在"})
+		return
+	}
+	if u.Role == "admin" && req.Role != "admin" {
+		if n, _ := api.store.CountUsersByRole("admin"); n <= 1 {
+			c.JSON(400, gin.H{"error": "至少保留一个管理员账号"})
+			return
+		}
+	}
+	if err := api.store.UpdateUserRole(name, req.Role); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "user_role", Object: name, ClientIP: c.ClientIP(), Result: req.Role})
+	c.JSON(200, gin.H{"ok": true})
+}
+
+// resetUserPassword 管理员重置用户口令（吊销该用户全部会话）
+func (api *API) resetUserPassword(c *gin.Context) {
+	name := c.Param("username")
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.Password) < 6 {
+		c.JSON(400, gin.H{"error": "密码至少 6 位"})
+		return
+	}
+	if _, err := api.store.GetUser(name); err != nil {
+		c.JSON(404, gin.H{"error": "用户不存在"})
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	if err := api.store.UpdateUserPassword(name, string(hash)); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	_ = api.store.DeleteUserTokensExcept(name, "")
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "user_reset_password", Object: name, ClientIP: c.ClientIP(), Result: "success"})
+	c.JSON(200, gin.H{"ok": true})
+}
+
+// deleteUser 删除用户（不可删除自己与最后一个管理员）
+func (api *API) deleteUser(c *gin.Context) {
+	name := c.Param("username")
+	if name == c.GetString("username") {
+		c.JSON(400, gin.H{"error": "不能删除当前登录账号"})
+		return
+	}
+	u, err := api.store.GetUser(name)
+	if err != nil {
+		c.JSON(404, gin.H{"error": "用户不存在"})
+		return
+	}
+	if u.Role == "admin" {
+		if n, _ := api.store.CountUsersByRole("admin"); n <= 1 {
+			c.JSON(400, gin.H{"error": "至少保留一个管理员账号"})
+			return
+		}
+	}
+	if err := api.store.DeleteUser(name); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "user_delete", Object: name, ClientIP: c.ClientIP(), Result: "success"})
+	c.JSON(200, gin.H{"ok": true})
 }
 
 func (api *API) logout(c *gin.Context) {
@@ -361,9 +562,15 @@ func (api *API) importAssets(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "项目不存在"})
 		return
 	}
-	ips, domains, urls, err := engine.ParseTargets(req.Content, req.Type, api.cfg.Scan.MaxTargetsPerTask)
+	ips, domains, urls, orgs, err := engine.ParseTargets(req.Content, req.Type, api.cfg.Scan.MaxTargetsPerTask)
 	if err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	// 公司名称不能直接当资产导入（无 IP/域名/URL 形态）：任务目标里输入公司名，
+	// 由扫描任务经空间测绘组织维度收集；直接导入时明确提示而非静默丢弃
+	if len(orgs) > 0 {
+		c.JSON(400, gin.H{"error": fmt.Sprintf("输入包含公司名称（%s），请在 扫描任务→目标 中输入公司名由任务收集，或使用 资产导入→公司资产收集", orgs[0])})
 		return
 	}
 	var newIPs, newDomains, newURLs, failed int
@@ -465,8 +672,10 @@ func (api *API) listAssets(c *gin.Context) {
 		api.listTable(c, "asset_urls", "url")
 	case "port":
 		api.listTable(c, "asset_ports", "ip, port")
+	case "miniprogram", "official_account", "app":
+		api.listDigitals(c)
 	default:
-		c.JSON(400, gin.H{"error": "type 必须为 ip/domain/web/url/port"})
+		c.JSON(400, gin.H{"error": "type 必须为 ip/domain/web/url/port/miniprogram/official_account/app"})
 	}
 }
 
@@ -475,6 +684,89 @@ func (api *API) listDomains(c *gin.Context) { api.listTable(c, "asset_domains", 
 func (api *API) listPorts(c *gin.Context)   { api.listTable(c, "asset_ports", "ip, port") }
 func (api *API) listURLs(c *gin.Context)    { api.listTable(c, "asset_urls", "url") }
 func (api *API) listWebs(c *gin.Context)    { api.listTable(c, "asset_web", "url") }
+
+// ---------- 数字资产（小程序/公众号/APP） ----------
+
+// listDigitals 数字资产列表：kind 取 ?kind= 或 ?type=（空=全部类别）
+func (api *API) listDigitals(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	kind := strings.TrimSpace(c.Query("kind"))
+	if kind == "" {
+		kind = strings.TrimSpace(c.Query("type"))
+	}
+	limit, offset := page(c)
+	rows, total, err := api.store.ListDigitalsPaged(pid, kind, strings.TrimSpace(c.Query("q")), limit, offset)
+	if err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"total": total, "items": rows})
+}
+
+// createDigital 登记数字资产（幂等：同类别同唯一标识已存在则刷新字段）
+func (api *API) createDigital(c *gin.Context) {
+	var d model.AssetDigital
+	if err := c.ShouldBindJSON(&d); err != nil {
+		c.JSON(400, gin.H{"error": "参数错误"})
+		return
+	}
+	if d.ProjectID <= 0 { // project_id 支持 body 与查询参数两种传法
+		d.ProjectID, _ = strconv.ParseInt(c.Query("project_id"), 10, 64)
+	}
+	if d.ProjectID <= 0 {
+		c.JSON(400, gin.H{"error": "缺少 project_id"})
+		return
+	}
+	if _, err := api.store.GetProject(d.ProjectID); err != nil {
+		c.JSON(404, gin.H{"error": "项目不存在"})
+		return
+	}
+	if d.Source == "" {
+		d.Source = "手工"
+	}
+	id, isNew, err := api.store.UpsertDigital(d)
+	if err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	if id == 0 {
+		c.JSON(400, gin.H{"error": "该资产已删除拉黑，请先在「不再采集的资产」中恢复后再登记"})
+		return
+	}
+	action, result := "update_digital", "已存在，刷新字段"
+	if isNew {
+		action, result = "create_digital", fmt.Sprintf("created id=%d", id)
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: action,
+		Object: fmt.Sprintf("%s:%s", d.Kind, d.Name), ClientIP: c.ClientIP(), Result: result})
+	c.JSON(200, gin.H{"id": id, "is_new": isNew})
+}
+
+// updateDigital 编辑数字资产（kind 可改，唯一标识随名称/AppID/微信号重算）
+func (api *API) updateDigital(c *gin.Context) {
+	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	pid, _ := strconv.ParseInt(c.Query("project_id"), 10, 64)
+	var d model.AssetDigital
+	if err := c.ShouldBindJSON(&d); err != nil || id <= 0 || pid <= 0 {
+		c.JSON(400, gin.H{"error": "参数错误"})
+		return
+	}
+	ok, err := api.store.UpdateDigital(pid, id, d)
+	if err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	if !ok {
+		c.JSON(404, gin.H{"error": "数字资产不存在"})
+		return
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "update_digital",
+		Object: fmt.Sprintf("%s:%s#%d", d.Kind, d.Name, id), ClientIP: c.ClientIP(), Result: "success"})
+	c.JSON(200, gin.H{"ok": true})
+}
 func (api *API) listVulns(c *gin.Context) {
 	// 列表不返回 request/response 报文（详情接口按需获取）
 	pid, ok := projID(c)
@@ -598,6 +890,7 @@ func (api *API) writeMappingToConfig(m mapper.Config) {
 		"shodan_enable": m.ShodanEnable, "shodan_key": m.ShodanKey, "shodan_base_url": m.ShodanBaseURL, "shodan_interval_ms": m.ShodanIntervalMs,
 		"zerozone_enable": m.ZeroZoneEnable, "zerozone_key_id": m.ZeroZoneKeyID, "zerozone_base_url": m.ZeroZoneBaseURL, "zerozone_interval_ms": m.ZeroZoneIntervalMs,
 		"zoomeye_enable": m.ZoomEyeEnable, "zoomeye_key": m.ZoomEyeKey, "zoomeye_base_url": m.ZoomEyeBaseURL, "zoomeye_interval_ms": m.ZoomEyeIntervalMs,
+		"pan_auth": m.PanAuth,
 	}
 	out, err := yaml.Marshal(y)
 	if err != nil {
@@ -660,40 +953,15 @@ func (api *API) aiAnalyzeAll(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "AI 研判未启用"})
 		return
 	}
-	// 取全部未标记漏洞
-	vulns, err := api.store.QueryPage("vulnerabilities", pid, "COALESCE(mark,'') = ''", nil, "id", 500, 0)
-	if err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+	// 全量研判：后台 drain 循环自动分批入队，直至未标记漏洞全部完成
+	started, total := api.engine.DrainVulnAIAll(pid)
+	if !started {
+		c.JSON(200, gin.H{"started": true, "count": 0, "note": "无未标记漏洞或 AI 研判未启用"})
 		return
 	}
-	if len(vulns) == 0 {
-		c.JSON(200, gin.H{"started": true, "count": 0, "note": "无未标记漏洞"})
-		return
-	}
-	count := len(vulns)
-	// gin.Context 在 handler 返回后会被回收复用：进入异步 goroutine 前先捕获用户名/IP
-	username, clientIP := c.GetString("username"), c.ClientIP()
-	go func() {
-		for _, v := range vulns {
-			id, _ := v["id"].(int64)
-			v2, err := api.store.GetVulnerability(id)
-			if err != nil {
-				continue
-			}
-			verdict, err := ai.Analyze(cfg, ai.VulnContext{
-				VulnID: v2.VulnID, Name: v2.Name, Severity: v2.Severity, Description: v2.Description,
-				URL: v2.URL, IP: v2.IP, Port: v2.Port, Evidence: v2.Evidence,
-				Request: v2.Request, Response: v2.Response,
-			})
-			if err != nil {
-				continue
-			}
-			api.store.SetVulnMark(id, verdict.Mark)
-		}
-		api.store.SystemLog(model.SystemLog{Username: username, Action: "ai_analyze_all",
-			Object: fmt.Sprintf("project=%d count=%d", pid, count), ClientIP: clientIP, Result: "done"})
-	}()
-	c.JSON(200, gin.H{"started": true, "count": count, "note": "单次最多研判 500 条未标记漏洞"})
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "ai_analyze_all",
+		Object: fmt.Sprintf("project=%d total=%d", pid, total), ClientIP: c.ClientIP(), Result: "started"})
+	c.JSON(200, gin.H{"started": true, "count": total, "note": "已加入研判队列，将自动分批直至全部完成"})
 }
 
 // aiListModels 获取 AI 可用模型列表
@@ -892,8 +1160,8 @@ func (api *API) createTask(c *gin.Context) {
 		return
 	}
 	if t.Phases != "" {
-		// 阶段化任务：校验阶段取值（collect/vulnscan/weakness/alive），mode 仅作展示
-		valid := map[string]bool{"collect": true, "portscan": true, "vulnscan": true, "weakness": true, "alive": true}
+		// 阶段化任务：校验阶段取值（collect/vulnscan/weakness/alive/泄露检测），mode 仅作展示
+		valid := map[string]bool{"collect": true, "portscan": true, "vulnscan": true, "weakness": true, "alive": true, "codeleak": true, "panleak": true}
 		for _, ph := range strings.Split(t.Phases, ",") {
 			if !valid[ph] {
 				c.JSON(400, gin.H{"error": "phases 含非法阶段: " + ph})
@@ -1020,14 +1288,211 @@ func (api *API) clearAssets(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "缺少 project_id"})
 		return
 	}
+	// 全部清空（purge=1）：全类型资产一次清空且不写拉黑清单——下次扫描会重新采集；
+	// :type 传 all 时按全类型循环清空
+	deleted := int64(0)
+	if c.Query("purge") == "1" && typ == "all" {
+		for _, t := range []string{"ip", "domain", "port", "web", "url", "miniprogram", "official_account", "app"} {
+			if n, err := api.store.ClearAssets(pid, t); err == nil {
+				deleted += n
+			}
+		}
+		api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "purge_assets",
+			Object: fmt.Sprintf("all project=%d", pid), ClientIP: c.ClientIP(), Result: fmt.Sprintf("deleted=%d purged=1", deleted)})
+		c.JSON(200, gin.H{"ok": true, "deleted": deleted, "purged": true})
+		return
+	}
+	// 全部删除：先记入项目级删除清单（拉黑，后续采集不再重复入库），覆盖全部资产类型
+	blacklisted := 0
+	if tbl := assetTableOf(typ); tbl != "" {
+		// 数字资产三类共用一张表：按 kind 过滤遍历，只拉黑当前类别的行
+		where, args := "project_id=?", []any{pid}
+		if store.DigitalKinds[typ] {
+			where, args = "project_id=? AND kind=?", []any{pid, typ}
+		}
+		if rows, err := api.store.QueryPage(tbl, pid, where, args, "", 1<<20, 0); err == nil && len(rows) > 0 {
+			items := make([]model.DeletedAsset, 0, len(rows))
+			for _, r := range rows {
+				key, detail := deletedAssetKeyOf(typ, r)
+				if key != "" {
+					items = append(items, model.DeletedAsset{ProjectID: pid, AssetType: typ, Asset: key, Detail: detail})
+				}
+			}
+			blacklisted = api.store.AddDeletedAssets(pid, items)
+		}
+	}
 	n, err := api.store.ClearAssets(pid, typ)
 	if err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
+	deleted = n
 	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "clear_assets",
-		Object: fmt.Sprintf("%s project=%d", typ, pid), ClientIP: c.ClientIP(), Result: fmt.Sprintf("deleted=%d", n)})
-	c.JSON(200, gin.H{"ok": true, "deleted": n})
+		Object: fmt.Sprintf("%s project=%d", typ, pid), ClientIP: c.ClientIP(), Result: fmt.Sprintf("deleted=%d blacklisted=%d", n, blacklisted)})
+	c.JSON(200, gin.H{"ok": true, "deleted": n, "blacklisted": blacklisted})
+}
+
+// addDeletedAsset 手动拉黑：记入不再采集清单，并移除库内同键资产
+//（Web 级联其 URL/指纹，IP 级联其端口——与页面删除同口径）
+func (api *API) addDeletedAsset(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		AssetType string `json:"asset_type"`
+		Asset     string `json:"asset"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || assetTableOf(req.AssetType) == "" {
+		c.JSON(400, gin.H{"error": "参数错误：asset_type 取值 ip/domain/port/web/url/miniprogram/official_account/app"})
+		return
+	}
+	req.Asset = strings.TrimSpace(req.Asset)
+	if req.Asset == "" || len(req.Asset) > 768 {
+		c.JSON(400, gin.H{"error": "asset 不能为空且最长 768 字符"})
+		return
+	}
+	// Web/URL 键做根斜杠归一：拉黑 https://host 与 https://host/ 任一写法都拦得住（与资产唯一键同口径）
+	if req.AssetType == "web" || req.AssetType == "url" {
+		req.Asset = store.CanonicalURL(req.Asset)
+	}
+	// 库内同键资产移除（存在时）
+	switch req.AssetType {
+	case "web":
+		if rows, err := api.store.QueryPage("asset_web", pid, "url=?", []any{req.Asset}, "", 1, 0); err == nil && len(rows) > 0 {
+			id := idOf(rows[0])
+			if id > 0 {
+				api.store.DeleteWebCascade(pid, id)
+			}
+		}
+	case "ip":
+		if rows, err := api.store.QueryPage("asset_ips", pid, "ip=?", []any{req.Asset}, "", 1, 0); err == nil && len(rows) > 0 {
+			api.store.Exec(`DELETE FROM asset_ports WHERE project_id=? AND ip=?`, pid, req.Asset)
+			api.store.Exec(`DELETE FROM asset_ips WHERE project_id=? AND ip=?`, pid, req.Asset)
+		}
+	case "port":
+		ip, port, proto, valid := store.ParsePortKey(req.Asset)
+		if !valid {
+			c.JSON(400, gin.H{"error": "端口格式应为 ip:端口/协议（如 192.0.2.1:22/tcp）"})
+			return
+		}
+		api.store.Exec(`DELETE FROM asset_ports WHERE project_id=? AND ip=? AND port=? AND protocol=?`, pid, ip, port, proto)
+	case "domain":
+		api.store.Exec(`DELETE FROM asset_domains WHERE project_id=? AND domain=?`, pid, req.Asset)
+	case "url":
+		api.store.Exec(`DELETE FROM asset_urls WHERE project_id=? AND url=?`, pid, req.Asset)
+	case "miniprogram", "official_account", "app":
+		// 数字资产键形如 kind:identifier；手动拉黑只填标识（AppID/微信号/名称）时自动补前缀
+		idf := strings.TrimPrefix(req.Asset, req.AssetType+":")
+		req.Asset = req.AssetType + ":" + idf
+		api.store.Exec(`DELETE FROM asset_digital WHERE project_id=? AND kind=? AND identifier=?`, pid, req.AssetType, idf)
+	}
+	n := api.store.AddDeletedAssets(pid, []model.DeletedAsset{{ProjectID: pid, AssetType: req.AssetType, Asset: req.Asset, Detail: "手动拉黑"}})
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "blacklist_asset",
+		Object: req.AssetType + " " + req.Asset, ClientIP: c.ClientIP(), Result: fmt.Sprintf("added=%d", n)})
+	c.JSON(200, gin.H{"ok": true, "blacklisted": n})
+}
+
+func idOf(row map[string]any) int64 {
+	switch v := row["id"].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	}
+	return 0
+}
+
+// listDeletedWebs 项目级已删除资产列表（不再采集清单，全类型）
+func (api *API) listDeletedWebs(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	limit, offset := page(c)
+	items, total, err := api.store.ListDeletedAssets(pid, limit, offset)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"items": items, "total": total})
+}
+
+// restoreDeletedWeb 恢复采集：移除单条删除记录（资产由下次扫描/采集重新入库）
+func (api *API) restoreDeletedWeb(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	if id <= 0 {
+		c.JSON(400, gin.H{"error": "参数错误：需要合法 id"})
+		return
+	}
+	restored, err := api.store.RestoreDeletedAsset(pid, id)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	if !restored {
+		c.JSON(404, gin.H{"error": "记录不存在"})
+		return
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "restore_deleted_web",
+		Object: fmt.Sprintf("id=%d", id), ClientIP: c.ClientIP(), Result: "success"})
+	c.JSON(200, gin.H{"ok": true})
+}
+
+// clearDeletedWebs 清空项目的删除记录（全部恢复采集）
+func (api *API) clearDeletedWebs(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	n, err := api.store.ClearDeletedAssets(pid)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "clear_deleted_webs",
+		Object: fmt.Sprintf("project=%d", pid), ClientIP: c.ClientIP(), Result: fmt.Sprintf("restored=%d", n)})
+	c.JSON(200, gin.H{"ok": true, "restored": n})
+}
+
+// assetTableOf 资产类型 → 表名（数字资产三类共用 asset_digital，按 kind 区分）
+func assetTableOf(typ string) string {
+	m := map[string]string{"ip": "asset_ips", "domain": "asset_domains", "port": "asset_ports", "web": "asset_web", "url": "asset_urls",
+		"miniprogram": "asset_digital", "official_account": "asset_digital", "app": "asset_digital"}
+	return m[typ]
+}
+
+// deletedAssetKeyOf 资产行 → 拉黑键（端口键形如 1.2.3.4:22/tcp；web/url 键为 URL）
+func deletedAssetKeyOf(typ string, row map[string]any) (key, detail string) {
+	switch typ {
+	case "ip":
+		key, _ = row["ip"].(string)
+	case "domain":
+		key, _ = row["domain"].(string)
+	case "port":
+		ip, _ := row["ip"].(string)
+		port := 0
+		switch v := row["port"].(type) {
+		case int64:
+			port = int(v)
+		case int:
+			port = v
+		}
+		proto, _ := row["protocol"].(string)
+		key = store.PortKey(ip, port, proto)
+	case "web":
+		key, _ = row["url"].(string)
+		detail, _ = row["title"].(string)
+	case "url":
+		key, _ = row["url"].(string)
+	case "miniprogram", "official_account", "app":
+		key, detail = store.DigitalRowKey(typ, row)
+	}
+	return key, detail
 }
 
 // deleteAsset 删除资产（type: ip/domain/port/web/url）
@@ -1035,24 +1500,37 @@ func (api *API) deleteAsset(c *gin.Context) {
 	typ := c.Param("type")
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
 	pid, _ := strconv.ParseInt(c.Query("project_id"), 10, 64)
-	tableMap := map[string]string{"ip": "asset_ips", "domain": "asset_domains", "port": "asset_ports", "web": "asset_web", "url": "asset_urls"}
-	tbl, ok := tableMap[typ]
-	if !ok || id <= 0 || pid <= 0 {
+	tbl := assetTableOf(typ)
+	if tbl == "" || id <= 0 || pid <= 0 {
 		c.JSON(400, gin.H{"error": "参数错误：需要合法 type、id 与 project_id"})
 		return
 	}
+	// 项目级删除拉黑：删除前记录资产键（后续采集不再入库）
+	recBlacklist := func() {
+		rows, err := api.store.QueryPage(tbl, pid, "id=?", []any{id}, "", 1, 0)
+		if err != nil || len(rows) == 0 {
+			return
+		}
+		if key, detail := deletedAssetKeyOf(typ, rows[0]); key != "" {
+			api.store.AddDeletedAssets(pid, []model.DeletedAsset{{ProjectID: pid, AssetType: typ, Asset: key, Detail: detail}})
+		}
+	}
 	if typ == "web" {
-		// 级联删除其 URL 与指纹，避免仪表盘 URL 计数残留
+		// 先记录拉黑（URL/标题），再级联删除其 URL 与指纹
+		recBlacklist()
 		if _, err := api.store.DeleteWebCascade(pid, id); err != nil {
 			c.JSON(500, gin.H{"error": err.Error()})
 			return
 		}
+		api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "delete_asset",
+			Object: "web#" + strconv.FormatInt(id, 10), ClientIP: c.ClientIP(), Result: "success（已拉黑，不再采集）"})
 		c.JSON(200, gin.H{"ok": true})
 		return
 	}
 	// 删除 IP 资产级联其端口（与误报资产清理同口径，避免仪表盘端口计数残留）
+	recBlacklist()
 	if typ == "ip" {
-		if rows, err := api.store.QueryPage("asset_ips", pid, "id=?", []any{id}, "", 1, 0); err == nil && len(rows) > 0 {
+		if rows, err := api.store.QueryPage(tbl, pid, "id=?", []any{id}, "", 1, 0); err == nil && len(rows) > 0 {
 			if ip, _ := rows[0]["ip"].(string); ip != "" {
 				api.store.Exec(`DELETE FROM asset_ports WHERE project_id=? AND ip=?`, pid, ip)
 			}
@@ -1114,6 +1592,75 @@ func (api *API) setWhitelist(c *gin.Context) {
 	c.JSON(200, w)
 }
 
+// effectiveCustomPorts 自定义端口生效值：已手动保存 → 保存值；未保存 → 内置默认 38 个
+func (api *API) effectiveCustomPorts() (saved, effective string, count int, isDefault bool) {
+	v, _ := api.store.GetSetting("custom_ports")
+	saved = strings.TrimSpace(v)
+	if saved == "" {
+		effective = engine.DefaultCustomPortsSpec()
+		return saved, effective, len(engine.DefaultCustomPorts()), true
+	}
+	return saved, saved, len(engine.ParsePorts(saved, nil, api.cfg.Scan.MaxPortPerTarget)), false
+}
+
+// getPortOptions 端口选项（任务表单勾选时展示当前选择的端口内容）
+func (api *API) getPortOptions(c *gin.Context) {
+	def := engine.DefaultScanPorts()
+	saved, effective, customCount, isDefault := api.effectiveCustomPorts()
+	c.JSON(200, gin.H{
+		"default_ports": def, "default_count": len(def),
+		"full_count":        65535,
+		"custom":            saved,
+		"custom_effective":  effective,
+		"custom_count":      customCount,
+		"custom_is_default": isDefault,
+	})
+}
+
+// getCustomPorts 自定义端口范围（任务端口选择「自定义」时使用的全局配置）
+func (api *API) getCustomPorts(c *gin.Context) {
+	v, _ := api.store.GetSetting("custom_ports")
+	c.JSON(200, gin.H{"ports": v, "effective": apiEffective(api)})
+}
+
+// apiEffective 便捷返回自定义端口生效信息（供 getCustomPorts 响应）
+func apiEffective(api *API) map[string]any {
+	saved, effective, count, isDefault := api.effectiveCustomPorts()
+	return map[string]any{"saved": saved, "effective": effective, "count": count, "is_default": isDefault}
+}
+
+// setCustomPorts 保存自定义端口范围：格式如 80,443,8000-8100；空=清除。
+// 用引擎解析器校验格式，非法或数量超限直接拒绝（防误填导致扫描异常）
+func (api *API) setCustomPorts(c *gin.Context) {
+	var req struct {
+		Ports string `json:"ports"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": "参数错误：{ports:\"80,443,8000-8100\"}"})
+		return
+	}
+	spec := strings.TrimSpace(req.Ports)
+	if len(spec) > 8192 {
+		c.JSON(400, gin.H{"error": "端口范围过长（上限 8192 字符）"})
+		return
+	}
+	parsed := []int{}
+	if spec != "" {
+		parsed = engine.ParsePorts(spec, nil, api.cfg.Scan.MaxPortPerTarget)
+		if len(parsed) == 0 {
+			c.JSON(400, gin.H{"error": "端口格式无效：示例 80,443,8000-8100（留空表示不使用自定义端口）"})
+			return
+		}
+	}
+	if err := api.store.SetSetting("custom_ports", spec); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "set_custom_ports",
+		Object: fmt.Sprintf("%d 个端口", len(parsed)), ClientIP: c.ClientIP(), Result: "success"})
+	c.JSON(200, gin.H{"ports": spec, "count": len(parsed), "is_default": spec == ""})
+}
+
 // runTask 立即执行/重新执行任务
 func (api *API) runTask(c *gin.Context) {
 	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "run_task", Object: c.Param("id"), ClientIP: c.ClientIP(), Result: "restart"})
@@ -1131,10 +1678,17 @@ func (api *API) runTask(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "任务处于暂停状态，请先恢复或终止"})
 		return
 	}
-	// 旧执行协程仍在运行时直接重入队会被引擎防重入守卫静默丢弃（状态卡 pending），
-	// 先取消并等待其退出（限时 30 秒），仍退不出则拒绝重启
-	if api.engine.IsRunning(id) && !api.engine.StopAndWait(id, 30*time.Second) {
-		c.JSON(409, gin.H{"error": "上一次执行仍在收尾（大批量目标收尾较慢），请稍后重试重启"})
+	// 旧执行协程仍在收尾时（大扫描取消传播需数分钟）：取消并入队为 pending，
+	// 调度器在旧协程退出后自动拉起（防重入守卫期间 pollLoop 每 2 秒重试，不会丢）。
+	// 此前同步等待 30 秒超时返回 409 且任务已被取消，连点重启始终无效
+	if api.engine.IsRunning(id) {
+		api.engine.Cancel(id)
+		api.engine.StopAndWait(id, 2*time.Second) // 快收尾的场景直接完成重启；慢收尾交给调度器
+		if err := api.store.RequeueTask(id); err != nil {
+			c.JSON(500, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(200, gin.H{"ok": true, "message": "已请求重启：上一次执行正在收尾，完成后自动开始"})
 		return
 	}
 	if err := api.store.RequeueTask(id); err != nil {
@@ -1193,7 +1747,7 @@ func (api *API) updateTask(c *gin.Context) {
 	}
 	if req.Phases != "" {
 		for _, ph := range strings.Split(req.Phases, ",") {
-			if !map[string]bool{"collect": true, "portscan": true, "vulnscan": true, "weakness": true, "alive": true}[ph] {
+			if !map[string]bool{"collect": true, "portscan": true, "vulnscan": true, "weakness": true, "alive": true, "codeleak": true, "panleak": true}[ph] {
 				c.JSON(400, gin.H{"error": "phases 含非法阶段: " + ph})
 				return
 			}
@@ -1238,7 +1792,7 @@ func (api *API) updateTask(c *gin.Context) {
 
 func (api *API) taskLogs(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	logs, err := api.store.TaskLogs(id, 200)
+	logs, err := api.store.TaskLogs(id, 2000) // 逐目标扫描明细产生大量行，取最新 2000 条
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -1349,18 +1903,24 @@ func (api *API) export(c *gin.Context) {
 		"ips": "asset_ips", "domains": "asset_domains", "ports": "asset_ports",
 		"webs": "asset_web", "urls": "asset_urls", "vulnerabilities": "vulnerabilities",
 		"weaknesses": "weaknesses",
+		// 数字资产三类共用一张表，导出按 kind 过滤（见 exportKind）
+		"miniprograms": "asset_digital", "official_accounts": "asset_digital", "apps": "asset_digital",
 	}
 	t, okT := tableMap[table]
 	if !okT {
-		c.JSON(400, gin.H{"error": "type 必须为 ips/domains/ports/webs/urls/vulnerabilities/weaknesses"})
+		c.JSON(400, gin.H{"error": "type 必须为 ips/domains/ports/webs/urls/vulnerabilities/weaknesses/miniprograms/official_accounts/apps"})
 		return
 	}
 	// 弱点导出尊重界面当前筛选（类型/搜索/标记），与列表口径一致
 	var rows []map[string]any
 	var err error
-	if table == "weaknesses" {
+	exportKind := map[string]string{"miniprograms": "miniprogram", "official_accounts": "official_account", "apps": "app"}[table]
+	switch {
+	case table == "weaknesses":
 		rows, _, err = api.store.ListWeaknessesPaged(pid, c.Query("q"), c.Query("wk"), c.Query("mark"), 100000, 0)
-	} else {
+	case exportKind != "":
+		rows, err = api.store.QueryPage(t, pid, "kind=?", []any{exportKind}, "id", 100000, 0)
+	default:
 		rows, err = api.store.QueryPage(t, pid, "", nil, "id", 100000, 0)
 	}
 	if err != nil {
@@ -1700,7 +2260,7 @@ func (api *API) mappingQuery(c *gin.Context) {
 	}
 	// 存活探测后再入库
 	alive, dead := mapper.VerifyAlive(recs, 4, 32)
-	nip, nd, np, nw := mapper.Import(api.store, req.ProjectID, 0, alive, nil, api.store.GetFPAssets(req.ProjectID), api.store.GetFPServers(req.ProjectID), api.store.GetFPTechs(req.ProjectID)) // 手动测绘查询不做一致性过滤（无任务域名基准），但尊重误报资产配置与服务器/技术栈过滤
+	nip, nd, np, nw := mapper.Import(api.store, req.ProjectID, 0, alive, nil, api.store.GetFPAssets(req.ProjectID), api.store.GetFPServers(req.ProjectID), api.store.GetFPTechs(req.ProjectID), api.store.GetScopeAssets(req.ProjectID)) // 手动测绘查询不做一致性过滤（无任务域名基准），但尊重误报资产配置与服务器/技术栈过滤与资产范围配置
 	api.store.SystemLog(model.SystemLog{
 		Username: c.GetString("username"), Action: "mapping_query",
 		Object: req.Target, ClientIP: c.ClientIP(), Result: fmt.Sprint(len(recs), " records"),
@@ -1711,6 +2271,362 @@ func (api *API) mappingQuery(c *gin.Context) {
 		"new_ips": nip, "new_domains": nd, "new_ports": np, "new_webs": nw,
 		"sample": headN(alive, 10), "errors": errs,
 	})
+}
+
+// mappingQueryOrg 按公司名称收集互联网资产：向支持组织维度的已启用测绘引擎
+// （FOFA org= / Quake org: / Shodan org: / 0.zone 站点标题）发起查询，
+// 存活探测后入库当前项目（误报资产/服务器/技术栈过滤同全链路口径）
+func (api *API) mappingQueryOrg(c *gin.Context) {
+	var req struct {
+		ProjectID int64  `json:"project_id"`
+		Org       string `json:"org"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.ProjectID <= 0 || strings.TrimSpace(req.Org) == "" {
+		c.JSON(400, gin.H{"error": "参数错误：需要 project_id 与 org（公司名称）"})
+		return
+	}
+	if _, err := api.store.GetProject(req.ProjectID); err != nil {
+		c.JSON(404, gin.H{"error": "项目不存在"})
+		return
+	}
+	org := strings.TrimSpace(req.Org)
+	recs, errs := mapper.QueryAllOrg(org)
+	if len(recs) == 0 && len(errs) > 0 {
+		msgs := []string{}
+		for k, v := range errs {
+			msgs = append(msgs, k+": "+v)
+		}
+		c.JSON(502, gin.H{"error": "公司资产查询失败", "detail": msgs})
+		return
+	}
+	alive, dead := mapper.VerifyAlive(recs, 4, 32)
+	nip, nd, np, nw := mapper.Import(api.store, req.ProjectID, 0, alive, nil, api.store.GetFPAssets(req.ProjectID), api.store.GetFPServers(req.ProjectID), api.store.GetFPTechs(req.ProjectID), api.store.GetScopeAssets(req.ProjectID))
+	api.store.SystemLog(model.SystemLog{
+		Username: c.GetString("username"), Action: "mapping_query_org",
+		Object: org, ClientIP: c.ClientIP(), Result: fmt.Sprint(len(recs), " records"),
+	})
+	// 按引擎分组计数（多引擎参与时避免排在后面的引擎被大结果量引擎淹没看不到）
+	counts := map[string]int{}
+	for _, r := range recs {
+		counts[r.Provider]++
+	}
+	c.JSON(200, gin.H{
+		"org": org, "total": len(recs), "by_provider": counts,
+		"verified_alive": len(alive), "dropped_dead": dead,
+		"new_ips": nip, "new_domains": nd, "new_ports": np, "new_webs": nw,
+		"sample": headN(alive, 10), "errors": errs,
+	})
+}
+
+// ---------- 代码/文档泄露检测（0.zone query_type=code） ----------
+
+// leakQuery 泄露检索预览：按 0.zone 代码/文档语法查询（password、tags=配置文件、
+// related_company==公司名 等），只读不入库；page 从 1 计（大机构命中超一页时前端翻页）；
+// 入库走 /leak/import 勾选提交
+func (api *API) leakQuery(c *gin.Context) {
+	var req struct {
+		Query string `json:"query"`
+		Page  int    `json:"page"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": "参数错误"})
+		return
+	}
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		c.JSON(400, gin.H{"error": "查询语句为空"})
+		return
+	}
+	if len(q) > 500 {
+		c.JSON(400, gin.H{"error": "查询语句长度不可超过 500 字符"})
+		return
+	}
+	if req.Page <= 0 {
+		req.Page = 1
+	}
+	cfg := mapper.Current()
+	items, total, err := mapper.QueryCodeLeaks(cfg, q, cfg.Size, req.Page)
+	if err != nil {
+		c.JSON(502, gin.H{"error": "泄露检索失败: " + err.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"total": total, "page": req.Page, "count": len(items), "items": items})
+}
+
+// leakImport 将勾选的泄露检索结果入库为 type=codeleak 弱点，复用弱点体系的
+// 标记（实报/误报）/AI 研判/导出/UNIQUE 去重（同 URL 重复导入刷新不重复）
+func (api *API) leakImport(c *gin.Context) {
+	var req struct {
+		ProjectID int64             `json:"project_id"`
+		Items     []mapper.CodeLeak `json:"items"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.ProjectID <= 0 {
+		c.JSON(400, gin.H{"error": "参数错误：需要 project_id 与 items"})
+		return
+	}
+	if len(req.Items) == 0 {
+		c.JSON(400, gin.H{"error": "未选择任何泄露记录"})
+		return
+	}
+	if len(req.Items) > 100 {
+		c.JSON(400, gin.H{"error": "单次最多入库 100 条"})
+		return
+	}
+	ws := make([]model.Weakness, 0, len(req.Items))
+	for _, it := range req.Items {
+		if strings.TrimSpace(it.URL) == "" && strings.TrimSpace(it.Name) == "" {
+			continue
+		}
+		// 手动入库 TaskID=0；字段映射与任务阶段共用（engine.CodeLeakToWeakness）
+		ws = append(ws, engine.CodeLeakToWeakness(req.ProjectID, 0, it))
+	}
+	if len(ws) == 0 {
+		c.JSON(400, gin.H{"error": "所选记录缺少名称与 URL，无法入库"})
+		return
+	}
+	newFlags, ids, err := api.store.UpsertWeaknessBatch(ws)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	added := 0
+	for _, f := range newFlags {
+		if f {
+			added++
+		}
+	}
+	events.Publish("weaknesses")
+	api.store.InvalidateStats(req.ProjectID)
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "leak_import",
+		Object: fmt.Sprintf("project=%d", req.ProjectID), ClientIP: c.ClientIP(),
+		Result: fmt.Sprintf("imported=%d new=%d", len(ws), added)})
+	c.JSON(200, gin.H{"imported": len(ws), "new": added, "ids": ids})
+}
+
+// ---------- 网盘泄露检测（盘他 panothers.com 聚合搜索，无需 Key） ----------
+
+// panQuery 网盘资源检索预览：按关键词/网盘/类型/时间/排序查询公开分享资源，只读不入库
+func (api *API) panQuery(c *gin.Context) {
+	var req struct {
+		Keyword  string `json:"keyword"`
+		Server   string `json:"server"`
+		Category string `json:"category"`
+		Time     string `json:"time"`
+		Filter   string `json:"filter"`
+		Sort     string `json:"sort"`
+		Page     int    `json:"page"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": "参数错误"})
+		return
+	}
+	items, total, page, fallback, err := mapper.PanSearch(mapper.PanSearchParams{
+		Keyword: req.Keyword, Server: req.Server, Category: req.Category,
+		Time: req.Time, Filter: req.Filter, Sort: req.Sort, Page: req.Page,
+	})
+	if err != nil {
+		c.JSON(502, gin.H{"error": "网盘检索失败: " + err.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"total": total, "page": page, "count": len(items), "items": items, "fallback": fallback})
+}
+
+// panImport 将勾选的网盘资源入库为 type=panleak 弱点（复用弱点体系标记/AI 研判/导出/UNIQUE 去重）
+func (api *API) panImport(c *gin.Context) {
+	var req struct {
+		ProjectID int64                `json:"project_id"`
+		Items     []mapper.PanResource `json:"items"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.ProjectID <= 0 {
+		c.JSON(400, gin.H{"error": "参数错误：需要 project_id 与 items"})
+		return
+	}
+	if _, err := api.store.GetProject(req.ProjectID); err != nil {
+		c.JSON(404, gin.H{"error": "项目不存在"})
+		return
+	}
+	if len(req.Items) == 0 {
+		c.JSON(400, gin.H{"error": "未选择任何网盘资源"})
+		return
+	}
+	if len(req.Items) > 100 {
+		c.JSON(400, gin.H{"error": "单次最多入库 100 条"})
+		return
+	}
+	// 配置盘他账号时解析真实网盘分享地址（每查看一条消耗站内积分：单次入库上限 30 条，
+	// 失败/未配置账号保底盘他详情页地址，不阻断入库）
+	cfg := mapper.Current()
+	resolved, resolveFail := 0, 0
+	for i := range req.Items {
+		if resolved >= panResolveCapPerRequest {
+			break
+		}
+		it := req.Items[i]
+		if strings.TrimSpace(it.DetailURL) == "" {
+			continue
+		}
+		if real, ok, err := mapper.ResolvePanRealURLCached(cfg, it.DetailURL); ok {
+			req.Items[i].RealURL = real
+			resolved++
+		} else if err != nil {
+			resolveFail++
+		}
+	}
+	ws := make([]model.Weakness, 0, len(req.Items))
+	for _, it := range req.Items {
+		if strings.TrimSpace(it.Title) == "" && strings.TrimSpace(it.DetailURL) == "" {
+			continue
+		}
+		// 手动入库 TaskID=0；字段映射与任务阶段共用（engine.PanToWeakness）
+		ws = append(ws, engine.PanToWeakness(req.ProjectID, 0, it))
+	}
+	if len(ws) == 0 {
+		c.JSON(400, gin.H{"error": "所选记录缺少标题与链接，无法入库"})
+		return
+	}
+	newFlags, ids, err := api.store.UpsertWeaknessBatch(ws)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	added := 0
+	for _, f := range newFlags {
+		if f {
+			added++
+		}
+	}
+	events.Publish("weaknesses")
+	api.store.InvalidateStats(req.ProjectID)
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "pan_import",
+		Object: fmt.Sprintf("project=%d", req.ProjectID), ClientIP: c.ClientIP(),
+		Result: fmt.Sprintf("imported=%d new=%d resolved_real=%d", len(ws), added, resolved)})
+	c.JSON(200, gin.H{"imported": len(ws), "new": added, "ids": ids,
+		"resolved": resolved, "resolve_failed": resolveFail})
+}
+
+// panResolveCapPerRequest 单次入库解析真实地址的上限（保护盘他站内积分与请求时长）
+const panResolveCapPerRequest = 30
+
+// panResolveExisting 补全已入库网盘记录的真实地址：对 url 仍为盘他详情页的记录逐条解析
+// （配置盘他账号后使用；单次上限保护积分，返回 解析成功数/剩余数）
+func (api *API) panResolveExisting(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	cfg := mapper.Current()
+	if strings.TrimSpace(cfg.PanAuth) == "" {
+		c.JSON(400, gin.H{"error": "未配置盘他认证头（系统设置→空间测绘→网盘检测），无法解析真实地址"})
+		return
+	}
+	rows, _, err := api.store.ListWeaknessesPaged(pid, "", "panleak", "", 100000, 0)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	pending := []map[string]any{}
+	for _, r := range rows {
+		u, _ := r["url"].(string)
+		if strings.Contains(u, "panothers.com/resource/") {
+			pending = append(pending, r)
+		}
+	}
+	total := len(pending)
+	resolved, failed := 0, 0
+	failReasons := map[string]int{}
+	attempts := 0 // 成功+失败都计入上限：认证失效/积分不足时不会无界重试
+	for _, r := range pending {
+		if attempts >= panResolveCapPerRequest {
+			break
+		}
+		u, _ := r["url"].(string)
+		attempts++
+		real, ok2, err := mapper.ResolvePanRealURLCached(cfg, u)
+		if err != nil {
+			failed++
+			failReasons[err.Error()]++
+			continue
+		}
+		if !ok2 {
+			continue
+		}
+		id := idOf(r)
+		ctxJSON, _ := r["context"].(string)
+		if ctxJSON == "" {
+			ctxJSON = "{}"
+		}
+		var m map[string]any
+		json.Unmarshal([]byte(ctxJSON), &m)
+		if m == nil {
+			m = map[string]any{}
+		}
+		m["detail_url"], m["real_url"] = u, real
+		nb, _ := json.Marshal(m)
+		// 参数绑定更新（project 限定；弱点已按类型分表，store 按 ID 分段路由）
+		if err := api.store.UpdateWeaknessURLContext(id, pid, real, string(nb)); err != nil {
+			failed++
+			continue
+		}
+		resolved++
+	}
+	events.Publish("weaknesses")
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "pan_resolve_real",
+		Object: fmt.Sprintf("project=%d", pid), ClientIP: c.ClientIP(),
+		Result: fmt.Sprintf("resolved=%d failed=%d pending=%d", resolved, failed, total)})
+	note := fmt.Sprintf("本次解析 %d 条（单次上限 %d，保护站内积分）；剩余 %d 条可再次执行", resolved, panResolveCapPerRequest, total-resolved)
+	if len(failReasons) > 0 {
+		parts := make([]string, 0, len(failReasons))
+		for reason, n := range failReasons {
+			parts = append(parts, fmt.Sprintf("%s（%d 条）", reason, n))
+		}
+		note += "；失败原因：" + strings.Join(parts, "；")
+	}
+	c.JSON(200, gin.H{"resolved": resolved, "failed": failed, "pending": total - resolved, "note": note})
+}
+
+// ---------- 项目级报告导出（Excel / Word） ----------
+
+// reportExport 按项目导出完整检测报告：format=xlsx（每类检测内容一个 Sheet）/
+// format=docx（按内置《互联网资产测绘报告》模板渲染，单位名=项目名）
+func (api *API) reportExport(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	format := c.DefaultQuery("format", "xlsx")
+	if format != "xlsx" && format != "docx" {
+		c.JSON(400, gin.H{"error": "format 必须为 xlsx 或 docx"})
+		return
+	}
+	data, err := report.GatherReportData(api.store, pid)
+	if err != nil {
+		c.JSON(500, gin.H{"error": "报告数据读取失败: " + err.Error()})
+		return
+	}
+	var content []byte
+	// 文件名口径：项目名称 + 互联网暴露面报告（附导出日期保证唯一）
+	name := fmt.Sprintf("%s_互联网暴露面报告_%s", data.ProjectName, strings.ReplaceAll(data.GeneratedAt, ".", ""))
+	var contentType string
+	if format == "docx" {
+		content, err = report.BuildWord(data)
+		contentType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	} else {
+		content, err = report.BuildExcel(data)
+		contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	}
+	if err != nil {
+		c.JSON(500, gin.H{"error": "报告生成失败: " + err.Error()})
+		return
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "export_report",
+		Object: fmt.Sprintf("project=%d format=%s", pid, format), ClientIP: c.ClientIP(),
+		Result: fmt.Sprintf("bytes=%d", len(content))})
+	// RFC 5987：中文文件名同时给 filename* 与 ASCII 兜底
+	asciiName := fmt.Sprintf("report_%d_%s.%s", pid, strings.ReplaceAll(data.GeneratedAt, ".", ""), format)
+	c.Header("Content-Type", contentType)
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%s; filename*=UTF-8''%s.%s",
+		asciiName, url.PathEscape(name), format))
+	c.Data(200, contentType, content)
 }
 
 // ---------- 漏洞规则库 ----------
@@ -1813,6 +2729,30 @@ func (api *API) toggleVulnRule(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{"ok": true})
+}
+
+// bulkToggleVulnRules 按风险等级批量启停规则（审计留痕）
+func (api *API) bulkToggleVulnRules(c *gin.Context) {
+	var req struct {
+		Severities []string `json:"severities"`
+		Enabled    bool     `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": "参数错误"})
+		return
+	}
+	n, err := api.store.SetVulnRulesEnabledBySeverity(req.Severities, req.Enabled)
+	if err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	action := "rule_bulk_disable"
+	if req.Enabled {
+		action = "rule_bulk_enable"
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: action,
+		Object: strings.Join(req.Severities, ","), ClientIP: c.ClientIP(), Result: fmt.Sprintf("updated=%d", n)})
+	c.JSON(200, gin.H{"ok": true, "updated": n})
 }
 
 // clearVulnRules 清空整个规则库
@@ -1947,6 +2887,33 @@ func (api *API) setFPAssets(c *gin.Context) {
 	c.JSON(200, gin.H{"items": req.Items, "cleaned": gin.H{"ips": dIP, "domains": dDomain, "webs": dWeb, "urls": dURL}})
 }
 
+// splitFilterEntries 过滤条目拆分：按行 + 行内空格/制表符/中英文逗号/顿号再拆
+// （界面提示"每行一条"，但同一行写多个类型很常见——整串当子串永远匹配不上，表现为"过滤失效"）
+func splitFilterEntries(raw string) []string {
+	return splitFilterEntriesSep(raw, true)
+}
+
+// splitFilterEntriesSep 过滤条目拆分（splitSpace=false 时空格是值的组成部分——
+// 服务器类型/技术栈值可含空格，如 Server 头 "Lego Server"，空格拆分会破坏多词值）
+func splitFilterEntriesSep(raw string, splitSpace bool) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(raw, "\n") {
+		for _, part := range strings.FieldsFunc(line, func(r rune) bool {
+			if splitSpace && (r == ' ' || r == '\t') {
+				return true
+			}
+			return r == ',' || r == '，' || r == '、' || r == ';' || r == '；'
+		}) {
+			if p := strings.TrimSpace(part); p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
 // ---------- 服务器类型过滤（项目级）：Web Server 头命中则不入库 ----------
 
 func (api *API) getFPServers(c *gin.Context) {
@@ -1969,12 +2936,17 @@ func (api *API) setFPServers(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "参数错误"})
 		return
 	}
+	req.Items = splitFilterEntriesSep(strings.Join(req.Items, "\n"), false) // 换行/逗号分隔；空格是值的一部分（多词类型如 "Lego Server"）
 	if err := api.store.SetFPServers(pid, req.Items); err != nil {
 		c.JSON(500, gin.H{"error": "保存失败: " + err.Error()})
 		return
 	}
-	// 同步清理已入库的命中 Web（含其 URL 与指纹）
-	dWeb, _ := api.store.CleanupFPServers(pid, req.Items)
+	// 同步清理已入库的命中 Web（含其 URL 与指纹）；失败必须上抛——静默失败会让用户误以为过滤无效
+	dWeb, cerr := api.store.CleanupFPServers(pid, req.Items)
+	if cerr != nil {
+		c.JSON(500, gin.H{"error": "配置已保存，但存量清理失败: " + cerr.Error()})
+		return
+	}
 	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "set_fp_servers",
 		Object: fmt.Sprintf("project=%d n=%d", pid, len(req.Items)), ClientIP: c.ClientIP(),
 		Result: fmt.Sprintf("cleaned webs=%d", dWeb)})
@@ -2003,16 +2975,67 @@ func (api *API) setFPTechs(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "参数错误"})
 		return
 	}
+	req.Items = splitFilterEntriesSep(strings.Join(req.Items, "\n"), false) // 换行/逗号分隔；空格是值的一部分（多词技术栈）
 	if err := api.store.SetFPTechs(pid, req.Items); err != nil {
 		c.JSON(500, gin.H{"error": "保存失败: " + err.Error()})
 		return
 	}
-	// 同步清理已入库的命中 Web（含其 URL 与指纹）
-	dWeb, _ := api.store.CleanupFPTechs(pid, req.Items)
+	// 同步清理已入库的命中 Web（含其 URL 与指纹）；失败必须上抛——静默失败会让用户误以为过滤无效
+	dWeb, cerr := api.store.CleanupFPTechs(pid, req.Items)
+	if cerr != nil {
+		c.JSON(500, gin.H{"error": "配置已保存，但存量清理失败: " + cerr.Error()})
+		return
+	}
 	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "set_fp_techs",
 		Object: fmt.Sprintf("project=%d n=%d", pid, len(req.Items)), ClientIP: c.ClientIP(),
 		Result: fmt.Sprintf("cleaned webs=%d", dWeb)})
 	c.JSON(200, gin.H{"items": req.Items, "cleaned": gin.H{"webs": dWeb}})
+}
+
+// ---------- 资产范围过滤（项目级）：仅收录命中范围的 IP/域名，范围外不入库 ----------
+
+func (api *API) getScopeAssets(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	c.JSON(200, gin.H{"items": api.store.GetScopeAssets(pid)})
+}
+
+func (api *API) setScopeAssets(c *gin.Context) {
+	pid, ok := projID(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Items []string `json:"items"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": "参数错误"})
+		return
+	}
+	req.Items = splitFilterEntries(strings.Join(req.Items, "\n")) // 行内空格/逗号分隔的多条目拆为独立条目
+	if err := api.store.SetScopeAssets(pid, req.Items); err != nil {
+		c.JSON(500, gin.H{"error": "保存失败: " + err.Error()})
+		return
+	}
+	// 留空=取消范围限制，不清理存量；配置非空时同步清理范围外的存量资产（IP 含端口 / 域名 / Web 含 URL 与指纹 / 独立 URL）
+	cleaned := gin.H{}
+	if len(req.Items) > 0 {
+		dIP, dDomain, dWeb, dURL, cerr := api.store.CleanupOutOfScopeAssets(pid, req.Items)
+		if cerr != nil {
+			c.JSON(500, gin.H{"error": "配置已保存，但存量清理失败: " + cerr.Error()})
+			return
+		}
+		cleaned = gin.H{"ips": dIP, "domains": dDomain, "webs": dWeb, "urls": dURL}
+		api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "set_scope_assets",
+			Object: fmt.Sprintf("project=%d n=%d", pid, len(req.Items)), ClientIP: c.ClientIP(),
+			Result: fmt.Sprintf("cleaned ips=%d domains=%d webs=%d urls=%d", dIP, dDomain, dWeb, dURL)})
+	} else {
+		api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "set_scope_assets",
+			Object: fmt.Sprintf("project=%d n=0", pid), ClientIP: c.ClientIP(), Result: "cleared"})
+	}
+	c.JSON(200, gin.H{"items": req.Items, "cleaned": cleaned})
 }
 
 // ---------- 域名一致性校验 ----------
@@ -2169,34 +3192,17 @@ func (api *API) aiAnalyzeAllWeakness(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "AI 研判未启用"})
 		return
 	}
-	rows, err := api.store.UnmarkedWeaknesses(pid, 500)
-	if err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+	// 全量研判：后台 drain 循环自动分批入队，直至未标记记录全部完成
+	// type 空 = 弱点管理四类；type=codeleak/panleak = 泄露页按类型全量研判
+	typ := c.Query("type")
+	started, total := api.engine.DrainWeaknessAIAll(pid, typ)
+	if !started {
+		c.JSON(200, gin.H{"started": true, "count": 0, "note": "无未标记记录或 AI 研判未启用"})
 		return
 	}
-	if len(rows) == 0 {
-		c.JSON(200, gin.H{"started": true, "count": 0, "note": "无未标记弱点"})
-		return
-	}
-	count := 0
-	for _, r := range rows {
-		get := func(k string) string {
-			if v, ok := r[k]; ok {
-				return fmt.Sprint(v)
-			}
-			return ""
-		}
-		id, _ := strconv.ParseInt(get("id"), 10, 64)
-		if id <= 0 {
-			continue
-		}
-		api.engine.SubmitWeaknessAIAnalyze(id, ai.VulnContext{
-			VulnID: get("type"), Name: get("anchor"), Severity: get("severity"), Description: get("detail"),
-			URL: get("url"), Evidence: get("evidence"),
-		})
-		count++
-	}
-	c.JSON(200, gin.H{"started": true, "count": count, "note": "单次最多研判 500 条未标记弱点"})
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "ai_analyze_all_weakness",
+		Object: fmt.Sprintf("project=%d type=%s total=%d", pid, typ, total), ClientIP: c.ClientIP(), Result: "started"})
+	c.JSON(200, gin.H{"started": true, "count": total, "note": "已加入研判队列，将自动分批直至全部完成"})
 }
 
 // weaknessSettingsResp 弱点设置响应：检测配置 + 敏感字订阅（配置与状态，不含词表本体）
@@ -2336,40 +3342,45 @@ func (api *API) sensSubExcludesRestore(c *gin.Context) {
 	c.JSON(200, gin.H{"restored": n})
 }
 
-// ---------- 敏感路径检测（界面自定义规则，引擎不内置路径） ----------
+// ---------- 运行资源调控（内存/CPU 优化机制：软内存上限、GC 比例、并行度） ----------
 
-const leakPathsKey = "leak_paths"
-
-// loadLeakPaths 读取已保存的敏感路径规则（未保存返回空集——扫描将跳过该检测）
-func (api *API) loadLeakPaths() []builtin.LeakPath {
-	if saved, _ := api.store.GetSetting(leakPathsKey); saved != "" {
-		var ps []builtin.LeakPath
-		if json.Unmarshal([]byte(saved), &ps) == nil {
-			return ps
-		}
-	}
-	return []builtin.LeakPath{}
+// getRuntimeStats 实时运行指标（设置页监控卡轮询）
+func (api *API) getRuntimeStats(c *gin.Context) {
+	c.JSON(200, resctrl.Snapshot())
 }
 
-func (api *API) getLeakPaths(c *gin.Context) {
-	c.JSON(200, gin.H{"items": api.loadLeakPaths()})
-}
-
-func (api *API) setLeakPaths(c *gin.Context) {
-	var req struct {
-		Items []builtin.LeakPath `json:"items"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(400, gin.H{"error": "参数错误: " + err.Error()})
+// setRuntimeLimits 热调资源限制并持久化（settings 表 resctrl 键，重启后自动恢复）
+func (api *API) setRuntimeLimits(c *gin.Context) {
+	var l resctrl.Limits
+	if err := c.ShouldBindJSON(&l); err != nil {
+		c.JSON(400, gin.H{"error": "参数错误"})
 		return
 	}
-	builtin.SetLeakPaths(req.Items) // 先规范化（补 /、默认等级、生成编号），再保存规范化结果
-	data, _ := json.Marshal(builtin.CurrentLeakPaths())
-	if err := api.store.SetSetting(leakPathsKey, string(data)); err != nil {
-		c.JSON(500, gin.H{"error": "保存失败: " + err.Error()})
+	if l.MemoryLimitPct < 0 || l.MemoryLimitPct > 95 {
+		c.JSON(400, gin.H{"error": "memory_limit_pct 取值 0（不限）或 1-95（系统内存百分比）"})
 		return
 	}
-	c.JSON(200, gin.H{"items": builtin.CurrentLeakPaths()})
+	if l.MemoryLimitPct == 0 && (l.MemoryLimitMB < 0 || l.MemoryLimitMB > 1<<20) {
+		// 兼容旧版绝对值入参（换算在 resctrl 内完成）；新版前端只传百分比
+		c.JSON(400, gin.H{"error": "memory_limit_mb 取值 0（不限）或 256-1048576 MB"})
+		return
+	}
+	if l.GCPercent < 0 || l.GCPercent > 10000 {
+		c.JSON(400, gin.H{"error": "gc_percent 取值 0（默认 100）或 10-10000"})
+		return
+	}
+	if l.MaxProcs < 0 || l.MaxProcs > 1024 {
+		c.JSON(400, gin.H{"error": "max_procs 取值 0（全部核心）或 2-1024"})
+		return
+	}
+	applied := resctrl.Apply(l)
+	if data, err := json.Marshal(applied); err == nil {
+		api.store.SetSetting("resctrl", string(data))
+	}
+	api.store.SystemLog(model.SystemLog{Username: c.GetString("username"), Action: "set_runtime_limits",
+		Object:   fmt.Sprintf("mem=%d%%(%dMB) gc=%d procs=%d", applied.MemoryLimitPct, applied.MemoryLimitMB, applied.GCPercent, applied.MaxProcs),
+		ClientIP: c.ClientIP(), Result: "applied"})
+	c.JSON(200, resctrl.Snapshot())
 }
 
 // testWihScan 对指定 URL（页面或 JS）即时执行当前启用规则（对应 WIHscan 的 -u 模式）

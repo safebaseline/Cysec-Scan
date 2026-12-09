@@ -325,8 +325,8 @@ func UpdateOneRepoMirror(rootDir, rawURL, mirror string, upsert func(Rule) (bool
 	if err != nil {
 		return "", nil, err
 	}
-	return fmt.Sprintf("扫描 %d，新增 %d，更新 %d，不可执行 %d，失败 %d",
-		res.FilesScanned, res.Imported, res.Updated, res.Unsupported, res.Failed), newRules, nil
+	return fmt.Sprintf("扫描 %d，新增 %d，更新 %d，不可执行 %d，非nuclei拒收 %d，失败 %d",
+		res.FilesScanned, res.Imported, res.Updated, res.Unsupported, res.SkippedSrc, res.Failed), newRules, nil
 }
 
 func hostOf(u string) string {

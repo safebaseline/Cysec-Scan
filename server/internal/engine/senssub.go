@@ -29,6 +29,7 @@ const (
 	sensSubDarkKey   = "weakness_senssub_dark"   // 订阅中标记"用作暗链关键词"的文件词表
 	sensSubCustomKey = "weakness_senssub_custom" // 手工补充词条（更新保留，暗链/敏感字两用）
 	sensSubExclKey   = "weakness_senssub_excludes" // 排除词条（删除记录，更新时过滤不带回）
+	sensSubOriginKey = "weakness_senssub_origin" // 词条→来源词库名映射（界面"词库"列显示，更新时覆盖）
 )
 
 // SensSubView 界面所需的订阅视图（配置 + 状态，不含词表）
@@ -231,10 +232,11 @@ func (e *Engine) DiscoverSubFiles(base string) ([]string, error) {
 	return out, nil
 }
 
-// SensWordItem 词条 + 来源（pull=订阅拉取 / custom=手工补充）
+// SensWordItem 词条 + 来源（pull=订阅拉取 / custom=手工补充）+ 所属词库名
 type SensWordItem struct {
 	Word   string `json:"word"`
 	Origin string `json:"origin"`
+	File   string `json:"file,omitempty"` // 所属词库名（拉取词；同词多库取首见，手工词为空）
 }
 
 // SensWordsPage 词库管理页：词条分页 + 三类词量统计
@@ -247,7 +249,7 @@ type SensWordsPage struct {
 	Effective int            `json:"effective"` // 生效词条数
 }
 
-// SensSubWords 已入库词条搜索（大小写不敏感包含匹配，分页返回，附来源与各类词量统计）
+// SensSubWords 已入库词条搜索（大小写不敏感包含匹配，分页返回，附来源、所属词库与各类词量统计）
 func (e *Engine) SensSubWords(q string, offset, limit int) SensWordsPage {
 	words := e.cachedSensWords()
 	origin := map[string]string{}
@@ -258,6 +260,11 @@ func (e *Engine) SensSubWords(q string, offset, limit int) SensWordsPage {
 		if _, pulled := origin[w]; !pulled {
 			origin[w] = "custom" // 同词既在拉取又在手工时来源记拉取
 		}
+	}
+	// 词条→来源词库名（拉取更新时写入；存量数据无映射时词库列留空）
+	fileOf := map[string]string{}
+	if saved, _ := e.store.GetSetting(sensSubOriginKey); saved != "" {
+		json.Unmarshal([]byte(saved), &fileOf)
 	}
 	q = strings.ToLower(strings.TrimSpace(q))
 	matched := make([]string, 0, len(words))
@@ -281,7 +288,7 @@ func (e *Engine) SensSubWords(q string, offset, limit int) SensWordsPage {
 			if o == "" {
 				o = "pull"
 			}
-			items = append(items, SensWordItem{Word: w, Origin: o})
+			items = append(items, SensWordItem{Word: w, Origin: o, File: fileOf[w]})
 		}
 	}
 	pull := e.sensSubList(sensSubWordsKey)
@@ -450,6 +457,7 @@ func (e *Engine) UpdateSensSub() weakness.SubState {
 	var darkWords []string
 	errs := []string{}
 	fc := map[string]int{}
+	origin := map[string]string{} // 词条→来源词库名（同词多库时取首次出现；界面"词库"列显示）
 	for _, f := range cfg.Files {
 		if !f.Enabled {
 			continue
@@ -462,6 +470,11 @@ func (e *Engine) UpdateSensSub() weakness.SubState {
 		}
 		ws := weakness.ParseLexicon(ct, body)
 		fc[f.Name] = len(ws)
+		for _, w := range ws {
+			if _, ok := origin[w]; !ok {
+				origin[w] = f.Name
+			}
+		}
 		words = append(words, ws...)
 		if f.ForDark {
 			darkWords = append(darkWords, ws...)
@@ -485,6 +498,15 @@ func (e *Engine) UpdateSensSub() weakness.SubState {
 	darkWords = filter(weakness.MergeSensWords(nil, darkWords))
 	e.saveSensSubList(sensSubWordsKey, words)
 	e.saveSensSubList(sensSubDarkKey, darkWords)
+	// 词条→来源词库映射随拉取词表一并覆盖（排除清单过滤后仅保留生效词条的映射）
+	for w := range origin {
+		if exSet[w] {
+			delete(origin, w)
+		}
+	}
+	if od, err := json.Marshal(origin); err == nil {
+		e.store.SetSetting(sensSubOriginKey, string(od))
+	}
 	e.refreshSensCache()
 	st := weakness.SubState{
 		LastUpdate: store.NowLocal(),

@@ -115,3 +115,68 @@ func TestParseVerdict(t *testing.T) {
 		})
 	}
 }
+
+// 修复回归：模型回复夹散文/多个大括号片段时旧实现切出非法 JSON
+// （线上报 "AI JSON 解析失败: invalid character 'w'"）
+func TestParseVerdictRobust(t *testing.T) {
+	ok := `{"mark":"confirmed","confidence":"high","reasoning":"证据充分"}`
+	fp := `{"mark":"false_positive","confidence":"medium","reasoning":"泛匹配"}`
+	cases := []struct {
+		name string
+		in   string
+		mark string
+	}{
+		{"散文包裹多括号", "根据规则 {参见第一条} 与上下文，结论：\n" + ok + "\n（完）", "confirmed"},
+		{"前有坏片段后有有效JSON", "{wrong 片段}\n" + ok, "confirmed"},
+		{"字符串值内含大括号", `{"mark":"confirmed","reasoning":"包含 } 与 { 的说明"}`, "confirmed"},
+		{"中文标记实报", `{"mark":"实报","confidence":"high","reasoning":"报文吻合"}`, "confirmed"},
+		{"中文标记误报", `{"mark":"误报","confidence":"low","reasoning":"词库泛匹配"}`, "false_positive"},
+		{"英文别名true_positive", `{"mark":"true_positive","confidence":"high","reasoning":"x"}`, "confirmed"},
+		{"多候选取有效者", "{bad}\n{also bad}\n" + fp, "false_positive"},
+		{"围栏内前后散文", "```json\n结论如下 " + ok + " 请查收\n```", "confirmed"},
+		{"未闭合大括号", "研判 {mark: 未闭合", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := parseVerdict(tc.in)
+			if tc.mark == "" {
+				if err == nil {
+					t.Fatal("应返回错误")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("解析失败: %v", err)
+			}
+			if v.Mark != tc.mark {
+				t.Fatalf("mark = %s", v.Mark)
+			}
+		})
+	}
+}
+
+// 修复回归（线上真实失败样例）：reasoning 内含未转义双引号——
+// JSON 字符串在第一个内层 " 处提前闭合，报 invalid character 'X' after object key:value pair
+func TestParseVerdictUnescapedQuotes(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		mark string
+	}{
+		{"内层中文引号", `{"mark":"false_positive","confidence":"high","reasoning":"命中词「发情」系"发扬连续作战精神"中"发"与"情"跨字拼接，属正常表述"}`, "false_positive"},
+		{"引号后接数字", `{"mark":"false_positive","confidence":"high","reasoning":"命中词「9学」系日期"2019"与"学生"跨词拼接而成"}`, "false_positive"},
+		{"引号后接全角标点", `{"mark":"confirmed","confidence":"high","reasoning":"页面标题"登录后台"与正文一致"，证据充分"}`, "confirmed"},
+		{"已正确转义不受影响", `{"mark":"confirmed","confidence":"high","reasoning":"规范 \"转义\" 保留"}`, "confirmed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := parseVerdict(tc.in)
+			if err != nil {
+				t.Fatalf("解析失败: %v", err)
+			}
+			if v.Mark != tc.mark {
+				t.Fatalf("mark = %s", v.Mark)
+			}
+		})
+	}
+}

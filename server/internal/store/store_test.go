@@ -55,6 +55,32 @@ func TestUpsertVulnDedup(t *testing.T) {
 	}
 }
 
+func TestGetVulnerabilityPackets(t *testing.T) {
+	s := openTest(t)
+	v := model.Vulnerability{ProjectID: 1, VulnID: "CVE-X", Name: "n", Severity: "high", IP: "1.2.3.4", Port: 443,
+		URL: "https://1.2.3.4/", Request: "GET / HTTP/1.1\r\nHost: 1.2.3.4\r\n\r\n", Response: "HTTP/1.1 200 OK\r\n\r\nbody",
+		Scanner: "nuclei-engine"}
+	id, _, err := s.UpsertVuln(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 详情读回：报文/字段完整（回归：时间列扫 time.Time 在 MySQL parseTime=false 下
+	// 报 unsupported Scan，详情/标记/AI 研判接口全 404；现按约定走 NullString+timeParse）
+	d, err := s.GetVulnerability(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Request != v.Request || d.Response != v.Response {
+		t.Fatalf("请求/响应报文读回不一致: %q %q", d.Request, d.Response)
+	}
+	if d.VulnID != "CVE-X" || d.Port != 443 || d.Scanner != "nuclei-engine" {
+		t.Fatalf("字段读回不一致: %+v", d)
+	}
+	if d.FirstSeen.IsZero() || d.LastSeen.IsZero() {
+		t.Fatalf("时间字段应非零值: %v %v", d.FirstSeen, d.LastSeen)
+	}
+}
+
 func TestIPDetail(t *testing.T) {
 	s := openTest(t)
 	s.UpsertIP(model.AssetIP{ProjectID: 1, IP: "1.2.3.4"})

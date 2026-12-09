@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------- 通用 HTTP 辅助 ----------
@@ -42,10 +43,19 @@ func httpGet(rawURL string) ([]byte, error) {
 	if resp.StatusCode != 200 {
 		return body, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateStr(string(body), 200))
 	}
+	if len(body) == 0 {
+		return body, fmt.Errorf("HTTP %d 空响应（端点可能已变更/重定向）", resp.StatusCode)
+	}
 	return body, nil
 }
 
 func httpPost(rawURL string, payload any, headers map[string]string) ([]byte, error) {
+	return httpPostMax(rawURL, payload, headers, 10<<20)
+}
+
+// httpPostMax 带响应上限的 POST：代码/文档检索（query_type=code）100 条含完整源文
+// 实测可达 13MB+，默认 10MB 上限会截断 JSON 导致解析失败，大响应调用方需显式放宽
+func httpPostMax(rawURL string, payload any, headers map[string]string, maxBytes int64) ([]byte, error) {
 	data, _ := json.Marshal(payload)
 	req, err := http.NewRequest("POST", rawURL, strings.NewReader(string(data)))
 	if err != nil {
@@ -60,12 +70,15 @@ func httpPost(rawURL string, payload any, headers map[string]string) ([]byte, er
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != 200 {
 		return body, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateStr(string(body), 200))
+	}
+	if len(body) == 0 {
+		return body, fmt.Errorf("HTTP %d 空响应（端点可能已变更/重定向）", resp.StatusCode)
 	}
 	return body, nil
 }
@@ -94,11 +107,17 @@ func endpointURL(configured, def string) string {
 	return u
 }
 
+// truncateStr 字节上限截断，回退到 UTF-8 rune 边界：字节级硬切会把多字节
+// 中文/emoji 拦腰切断产生非法序列，MySQL 严格模式下入库报 Error 1366
 func truncateStr(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n]
+	cut := s[:n]
+	for i := 0; i < utf8.UTFMax-1 && len(cut) > 0 && !utf8.ValidString(cut); i++ {
+		cut = cut[:len(cut)-1] // 尾部落在多字节字符中间：逐字节回退到合法边界（最多 3 次）
+	}
+	return cut
 }
 
 func firstStr(v any) string {
@@ -255,14 +274,19 @@ func providerGet(name string, intervalMs int, rawURL string) ([]byte, error) {
 	}
 }
 
-// providerPost 带节流与限流退避重试的 POST
+// providerPost 带节流与限流退避重试的 POST（默认 10MB 响应上限）
 func providerPost(name string, intervalMs int, rawURL string, payload any, headers map[string]string) ([]byte, error) {
+	return providerPostMax(name, intervalMs, rawURL, payload, headers, 10<<20)
+}
+
+// providerPostMax 带节流/退避/自定义响应上限的 POST
+func providerPostMax(name string, intervalMs int, rawURL string, payload any, headers map[string]string, maxBytes int64) ([]byte, error) {
 	backoffs := []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
 	var body []byte
 	var err error
 	for attempt := 0; ; attempt++ {
 		throttle(name, intervalMs)
-		body, err = httpPost(rawURL, payload, headers)
+		body, err = httpPostMax(rawURL, payload, headers, maxBytes)
 		if err == nil {
 			return body, nil
 		}
@@ -297,6 +321,15 @@ func (p *fofaProvider) Query(c Config, target string, isDomain bool) ([]Record, 
 	if isDomain {
 		q = fmt.Sprintf(`domain="%s"`, target)
 	}
+	return p.queryByExpr(c, q)
+}
+
+// QueryByExpr 按原始 FOFA 查询表达式查询（公司组织等高级语法）
+func (p *fofaProvider) QueryByExpr(c Config, expr string) ([]Record, error) {
+	return p.queryByExpr(c, expr)
+}
+
+func (p *fofaProvider) queryByExpr(c Config, q string) ([]Record, error) {
 	// fields 顺序决定 results 数组的解析顺序
 	fields := "ip,port,protocol,domain,host,title,server"
 	u := endpointURL(c.FOFABaseURL, defaultFOFAURL) + "?" + url.Values{
@@ -400,11 +433,22 @@ func (p *quakeProvider) Query(c Config, target string, isDomain bool) ([]Record,
 	if isDomain {
 		q = fmt.Sprintf(`domain:"%s"`, target)
 	}
+	return p.queryByExpr(c, q)
+}
+
+// QueryByExpr 按原始 Quake 查询表达式查询（org:"公司名" 等高级语法）
+func (p *quakeProvider) QueryByExpr(c Config, expr string) ([]Record, error) {
+	return p.queryByExpr(c, expr)
+}
+
+func (p *quakeProvider) queryByExpr(c Config, q string) ([]Record, error) {
 	// 不带 include：实测部分账户等级对 include 字段有白名单（q2001 筛选字段传参错误），
-	// 默认即返回全量字段（含 components 组件指纹/location 等，比裁剪模式更丰富）
-	body, err := providerPost(p.Name(), effectiveInterval(p.Name(), c), endpointURL(c.QuakeBaseURL, defaultQuakeURL), map[string]any{
+	// 默认即返回全量字段（含 components 组件指纹/location 等，比裁剪模式更丰富）。
+	// 响应上限 64MB：全量字段 size=100 实测 19MB+，默认 10MB 会截断 JSON
+	// （日志表现为「响应解析失败: unexpected end of JSON input」）
+	body, err := providerPostMax(p.Name(), effectiveInterval(p.Name(), c), endpointURL(c.QuakeBaseURL, defaultQuakeURL), map[string]any{
 		"query": q, "size": c.Size, "start": 0, "latest": true,
-	}, map[string]string{"X-QuakeToken": c.QuakeKey})
+	}, map[string]string{"X-QuakeToken": c.QuakeKey}, 64<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -466,6 +510,41 @@ func (p *quakeProvider) Query(c Config, target string, isDomain bool) ([]Record,
 	return recs, nil
 }
 
+// mapPageLoop 页码制测绘引擎翻页循环：每页一次调用（消耗对应平台配额/积分），
+// 取够 total 或到达上限（pages 由各引擎独立配置字段归一后传入）收尾；首页失败上抛，
+// 中途页失败保留已取结果（部分数据优于整体失败）
+func mapPageLoop(pages int, fetch func(page int) ([]Record, int, error)) ([]Record, error) {
+	if pages <= 0 {
+		pages = 10
+	}
+	if pages > 50 {
+		pages = 50
+	}
+	var all []Record
+	got, total := 0, 0
+	for page := 1; page <= pages; page++ {
+		recs, tot, err := fetch(page)
+		if err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			break // 中途页失败：返回已取到的部分结果
+		}
+		if page == 1 {
+			total = tot
+		}
+		all = append(all, recs...)
+		got += len(recs)
+		if len(recs) == 0 {
+			break
+		}
+		if total > 0 && got >= total {
+			break
+		}
+	}
+	return all, nil
+}
+
 // ---------- Shodan ----------
 
 // shodanProvider Shodan：GET /shodan/host/search，key 参数鉴权，minify 精简
@@ -479,14 +558,29 @@ func (p *shodanProvider) Query(c Config, target string, isDomain bool) ([]Record
 	if isDomain {
 		q = fmt.Sprintf("hostname:%s", target)
 	}
+	return p.queryByExpr(c, q)
+}
+
+// QueryByExpr 按原始 Shodan 查询表达式查询（org:"公司名" 等高级语法）
+func (p *shodanProvider) QueryByExpr(c Config, expr string) ([]Record, error) {
+	return p.queryByExpr(c, expr)
+}
+
+func (p *shodanProvider) queryByExpr(c Config, q string) ([]Record, error) {
+	return mapPageLoop(c.ShodanPages, func(page int) ([]Record, int, error) { return p.fetchPage(c, q, page) })
+}
+
+// fetchPage Shodan 单页检索（page 从 1 计，每页 100 条由服务端默认）
+func (p *shodanProvider) fetchPage(c Config, q string, page int) ([]Record, int, error) {
 	u := endpointURL(c.ShodanBaseURL, defaultShodanURL) + "?" + url.Values{
 		"key":    {c.ShodanKey},
 		"query":  {q},
 		"minify": {"true"},
+		"page":   {strconv.Itoa(page)},
 	}.Encode()
 	body, err := providerGet(p.Name(), effectiveInterval(p.Name(), c), u)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var resp struct {
 		Error   string `json:"error"`
@@ -506,10 +600,10 @@ func (p *shodanProvider) Query(c Config, target string, isDomain bool) ([]Record
 		} `json:"matches"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, fmt.Errorf("响应解析失败: %v", err)
+		return nil, 0, fmt.Errorf("响应解析失败: %v", err)
 	}
 	if resp.Error != "" {
-		return nil, fmt.Errorf("Shodan API: %s", resp.Error)
+		return nil, 0, fmt.Errorf("Shodan API: %s", resp.Error)
 	}
 	recs := []Record{}
 	for _, m := range resp.Matches {
@@ -543,7 +637,7 @@ func (p *shodanProvider) Query(c Config, target string, isDomain bool) ([]Record
 		}
 		recs = append(recs, rec)
 	}
-	return recs, nil
+	return recs, resp.Total, nil
 }
 
 // ---------- 0.zone（零零信安） ----------
@@ -560,23 +654,38 @@ func (p *zeroZoneProvider) Query(c Config, target string, isDomain bool) ([]Reco
 	if isDomain {
 		q = fmt.Sprintf("url==%s", target)
 	}
+	return p.queryByExpr(c, q)
+}
+
+// QueryByExpr 按原始 0.zone 查询表达式查询（site.web_title=公司名 等高级语法）
+func (p *zeroZoneProvider) QueryByExpr(c Config, expr string) ([]Record, error) {
+	return p.queryByExpr(c, expr)
+}
+
+func (p *zeroZoneProvider) queryByExpr(c Config, q string) ([]Record, error) {
+	return mapPageLoop(c.ZeroZonePages, func(page int) ([]Record, int, error) { return p.fetchPage(c, q, page) })
+}
+
+// fetchPage 0.zone site 单页检索（page 从 1 计，pagesize 上限 100）
+func (p *zeroZoneProvider) fetchPage(c Config, q string, page int) ([]Record, int, error) {
 	body, err := providerPost(p.Name(), effectiveInterval(p.Name(), c), endpointURL(c.ZeroZoneBaseURL, defaultZeroZoneURL), map[string]any{
 		"query": q, "query_type": "site", "zone_key_id": c.ZeroZoneKeyID,
-		"page": 1, "pagesize": minInt(c.Size, 100),
+		"page": page, "pagesize": minInt(c.Size, 100),
 	}, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var resp struct {
-		Code    jsonCode        `json:"code"` // 实测为数字 0；宽容字符串形态与 Quake 同防
-		Message string          `json:"message"`
+		Code    jsonCode         `json:"code"` // 实测为数字 0；宽容字符串形态与 Quake 同防
+		Message string           `json:"message"`
+		Total   any              `json:"total"` // 容错字符串 "N/A" 等形态（codeleak 同口径）
 		Data    []map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, fmt.Errorf("响应解析失败: %v", err)
+		return nil, 0, fmt.Errorf("响应解析失败: %v", err)
 	}
 	if resp.Code != "0" {
-		return nil, fmt.Errorf("0.zone API(%s): %s", resp.Code, resp.Message)
+		return nil, 0, fmt.Errorf("0.zone API(%s): %s", resp.Code, resp.Message)
 	}
 	recs := []Record{}
 	for _, d := range resp.Data {
@@ -602,7 +711,7 @@ func (p *zeroZoneProvider) Query(c Config, target string, isDomain bool) ([]Reco
 		}
 		recs = append(recs, rec)
 	}
-	return recs, nil
+	return recs, firstInt(resp.Total), nil
 }
 
 // ---------- ZoomEye ----------
@@ -618,23 +727,38 @@ func (p *zoomEyeProvider) Query(c Config, target string, isDomain bool) ([]Recor
 	if isDomain {
 		q = fmt.Sprintf(`domain="%s"`, target)
 	}
+	return p.queryByExpr(c, q)
+}
+
+// QueryByExpr 按原始 ZoomEye 查询表达式查询（nil 语义：ZoomEye 组织维度不可靠，公司收集不启用）
+func (p *zoomEyeProvider) QueryByExpr(c Config, expr string) ([]Record, error) {
+	return p.queryByExpr(c, expr)
+}
+
+func (p *zoomEyeProvider) queryByExpr(c Config, q string) ([]Record, error) {
+	return mapPageLoop(c.ZoomEyePages, func(page int) ([]Record, int, error) { return p.fetchPage(c, q, page) })
+}
+
+// fetchPage ZoomEye 单页检索（page 从 1 计，pagesize 上限 100）
+func (p *zoomEyeProvider) fetchPage(c Config, q string, page int) ([]Record, int, error) {
 	body, err := providerPost(p.Name(), effectiveInterval(p.Name(), c), endpointURL(c.ZoomEyeBaseURL, defaultZoomEyeURL), map[string]any{
-		"qbase64": b64(q), "page": 1, "pagesize": minInt(c.Size, 100), "sub_type": "v4",
+		"qbase64": b64(q), "page": page, "pagesize": minInt(c.Size, 100), "sub_type": "v4",
 	}, map[string]string{"API-KEY": c.ZoomEyeKey})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var resp struct {
 		Code    int              `json:"code"`
 		Message string           `json:"message"`
+		Total   any              `json:"total"` // 容错形态（部分账户/包装形态缺省时记 0，按空页收尾）
 		Data    []map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, fmt.Errorf("响应解析失败: %v", err)
+		return nil, 0, fmt.Errorf("响应解析失败: %v", err)
 	}
 	// ZoomEye 成功码为 60000
 	if resp.Code != 60000 {
-		return nil, fmt.Errorf("ZoomEye API(%d): %s", resp.Code, resp.Message)
+		return nil, 0, fmt.Errorf("ZoomEye API(%d): %s", resp.Code, resp.Message)
 	}
 	recs := []Record{}
 	for _, d := range resp.Data {
@@ -658,7 +782,7 @@ func (p *zoomEyeProvider) Query(c Config, target string, isDomain bool) ([]Recor
 		}
 		recs = append(recs, rec)
 	}
-	return recs, nil
+	return recs, firstInt(resp.Total), nil
 }
 
 func minInt(a, b int) int {

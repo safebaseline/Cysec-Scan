@@ -25,6 +25,7 @@ import (
 	"cysec/internal/mapper"
 	"cysec/internal/model"
 	"cysec/internal/netproxy"
+	"cysec/internal/resctrl"
 	"cysec/internal/store"
 	"cysec/internal/ua"
 	"cysec/internal/vulnrule"
@@ -47,24 +48,40 @@ func main() {
 		ua.Set(cfg.UserAgent) // 兼容旧版独立 user_agent 字段；headers 中的 User-Agent 优先生效
 	}
 	ua.SetHeaders(cfg.Headers) // config.yaml headers 段：User-Agent 为全局 UA，其余为漏洞扫描引擎附加头
-	if err := os.MkdirAll(filepath.Dir(cfg.Database.Path), 0o755); err != nil {
-		log.Fatalf("创建数据目录失败: %v", err)
-	}
-
-	// 启动备份：拷贝现有数据库到 data/backups/（保留最近 7 份），防止意外清空不可恢复
-	backupDB(filepath.Dir(cfg.Database.Path), cfg.Database.Path)
-
+	var st *store.Store
 	dbExisted := false
-	if _, err := os.Stat(cfg.Database.Path); err == nil {
-		dbExisted = true
-	} else if m, _ := filepath.Glob(cfg.Database.Path + "?*"); len(m) > 0 {
-		dbExisted = true // SQLite 驱动会把连接参数拼进实际文件名
+	if cfg.Database.Driver == "mysql" {
+		// MySQL 后端（支持 Docker MySQL）：连接 + 建表；备份由 MySQL 侧负责（快照/主从），跳过文件备份
+		st, err = store.OpenMySQL(store.MySQLConfig{
+			Host: cfg.Database.MySQL.Host, Port: cfg.Database.MySQL.Port,
+			User: cfg.Database.MySQL.User, Password: cfg.Database.MySQL.Password,
+			Database: cfg.Database.MySQL.Database,
+		})
+		if err != nil {
+			log.Fatalf("连接 MySQL 失败: %v（检查 database.mysql 配置与 MySQL/Docker 是否就绪）", err)
+		}
+		defer st.Close()
+		dbExisted = true // MySQL 无本地库文件概念，不走"首次建库"提示
+		log.Printf("[初始化] 数据库: MySQL %s:%d/%s", nz(cfg.Database.MySQL.Host, "127.0.0.1"), firstNonZero(cfg.Database.MySQL.Port, 3306), nz(cfg.Database.MySQL.Database, "cysec"))
+	} else {
+		if err := os.MkdirAll(filepath.Dir(cfg.Database.Path), 0o755); err != nil {
+			log.Fatalf("创建数据目录失败: %v", err)
+		}
+
+		// 启动备份：拷贝现有数据库到 data/backups/（保留最近 7 份），防止意外清空不可恢复
+		backupDB(filepath.Dir(cfg.Database.Path), cfg.Database.Path)
+
+		if _, err := os.Stat(cfg.Database.Path); err == nil {
+			dbExisted = true
+		} else if m, _ := filepath.Glob(cfg.Database.Path + "?*"); len(m) > 0 {
+			dbExisted = true // SQLite 驱动会把连接参数拼进实际文件名
+		}
+		st, err = store.Open(cfg.Database.Path)
+		if err != nil {
+			log.Fatalf("打开数据库失败: %v", err)
+		}
+		defer st.Close()
 	}
-	st, err := store.Open(cfg.Database.Path)
-	if err != nil {
-		log.Fatalf("打开数据库失败: %v", err)
-	}
-	defer st.Close()
 	// Console 运行日志：标准 log 输出镜像入 system_logs（stderr 照常输出），
 	// 尽早安装以覆盖后续全部运行日志；日志管理界面"Console 运行"页签可查
 	consolelog.Start(st)
@@ -132,6 +149,24 @@ func main() {
 	}
 	a.WarnDefaultPassword()
 
+	// 端口扫描单 IP 并发：config.yaml scan 段（<=0 取默认 256；全局突发 ≈ 任务并发数 × 本值）
+	builtin.SetPortScanConcurrency(cfg.Scan.PortScanConcurrency)
+
+	// 运行资源调控（内存/CPU 优化）：设置表已保存则以设置表为准（界面热调持久化），否则用 config.yaml 的 runtime 段。
+	// 旧版绝对值（MB）在 Apply 内自动按系统内存换算为百分比
+	if saved, _ := st.GetSetting("resctrl"); saved != "" {
+		var rl resctrl.Limits
+		if json.Unmarshal([]byte(saved), &rl) == nil {
+			applied := resctrl.Apply(rl)
+			log.Printf("[初始化] 运行资源调控已从设置载入：软内存上限 %d%%（约 %dMB / 系统 %dMB）/ GOGC %d / GOMAXPROCS %d",
+				applied.MemoryLimitPct, applied.MemoryLimitMB, resctrl.TotalMemMB(), applied.GCPercent, applied.MaxProcs)
+		}
+	} else if cfg.Runtime != (config.Runtime{}) {
+		applied := resctrl.Apply(resctrl.Limits(cfg.Runtime))
+		log.Printf("[初始化] 运行资源调控已从 config.yaml 载入：软内存上限 %d%%（约 %dMB / 系统 %dMB）/ GOGC %d / GOMAXPROCS %d",
+			applied.MemoryLimitPct, applied.MemoryLimitMB, resctrl.TotalMemMB(), applied.GCPercent, applied.MaxProcs)
+	}
+
 	// AI 研判配置：设置表无记录时从 config.yaml 的 ai 段种子（界面保存后以设置表为准并写回 yaml）
 	if saved, _ := st.GetSetting("ai_config"); saved == "" && cfg.AI.BaseURL != "" {
 		if data, err := json.Marshal(cfg.AI); err == nil {
@@ -160,14 +195,6 @@ func main() {
 				log.Printf("[迁移] WIH 历史检测结果 %d 条已归并到弱点管理", n)
 			}
 			st.SetSetting("wih_weakness_migrated", "1")
-		}
-	}
-
-	// 敏感路径检测：启动时从库中恢复界面自定义规则（未配置则该检测跳过）
-	if saved, _ := st.GetSetting("leak_paths"); saved != "" {
-		var lps []builtin.LeakPath
-		if json.Unmarshal([]byte(saved), &lps) == nil {
-			builtin.SetLeakPaths(lps)
 		}
 	}
 
@@ -240,6 +267,12 @@ func main() {
 	// 前端静态资源（嵌入 web/dist）
 	r.NoRoute(func(c *gin.Context) {
 		p := c.Request.URL.Path
+		// API 前缀未命中路由说明是错误路径，返回 404 JSON；
+		// 走 SPA 兜底会把 index.html 当响应体返回，前端拿到 HTML 解析为无效 JSON 且状态码被掩盖
+		if strings.HasPrefix(p, "/api/") {
+			c.JSON(404, gin.H{"error": "接口不存在"})
+			return
+		}
 		if strings.Contains(p, "..") {
 			c.Status(404)
 			return
@@ -256,6 +289,13 @@ func main() {
 				return
 			}
 			p = "/index.html"
+		}
+		// 缓存策略：入口 index.html 必须每次回源校验（升级后引用新哈希资源名），
+		// 否则浏览器吃旧缓存导致界面停在旧版本；带内容哈希的静态资源可长缓存
+		if strings.HasPrefix(p, "/assets/") {
+			c.Header("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			c.Header("Cache-Control", "no-cache")
 		}
 		c.Data(200, mimeByExt(p), data)
 	})
@@ -552,4 +592,18 @@ func mimeByExt(p string) string {
 		return "application/json"
 	}
 	return "application/octet-stream"
+}
+
+func firstNonZero(n, def int) int {
+	if n == 0 {
+		return def
+	}
+	return n
+}
+
+func nz(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
 }

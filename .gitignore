@@ -27,3 +27,13 @@ web/node_modules/
 .vscode/
 *.swp
 .mimosa/
+local-run/
+
+# 本地工具与临时文件（不推送）
+.zcode-docgen/
+.zcode/
+.zcode_darkkeywords_backup.json
+server/wd.txt
+server/hdr_pass1.docx
+server/hdr_pass2.docx
+server/repack_only.docx

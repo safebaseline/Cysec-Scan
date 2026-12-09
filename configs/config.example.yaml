@@ -9,6 +9,13 @@ auth:
 database:
     driver: sqlite
     path: data/cysec.db
+    # MySQL 后端（支持 Docker MySQL）：driver 改为 mysql 并配置以下连接
+    # mysql:
+    #     host: 127.0.0.1   # Docker 容器名（如 cysec-mysql）或宿主机 IP
+    #     port: 3306
+    #     user: cysec
+    #     password: cysec_2024
+    #     database: cysec
 mapping:
     enabled: false
     fofa_base_url: ""
@@ -49,6 +56,8 @@ scan:
     subdomain_cert_query: true
     web_autoscan: true
     timeout_seconds: 5
+    max_running_tasks: 2
+    port_scan_concurrency: 256
     top_ports:
         - 21
         - 22

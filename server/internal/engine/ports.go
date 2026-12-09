@@ -1,52 +1,66 @@
 package engine
 
 import (
+	_ "embed"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 )
 
-// top1000 标准模式默认端口集（Top1000），sync.Once 保护懒初始化（并发 worker 共用）
+// defaultPortsRaw 默认扫描端口集（任务未填端口范围时使用）：
+// 6.5 万上限内精选的 687 个高风险/常见服务端口，按升序排列。
+//
+//go:embed default_ports.txt
+var defaultPortsRaw string
+
 var (
-	top1000Cached []int
-	top1000Once   sync.Once
+	defaultPortsCached []int
+	defaultPortsOnce   sync.Once
 )
 
-// servicePorts 精选常见服务端口（约 150 个，优先保证覆盖真实业务服务）
-var servicePorts = []int{
-	21, 22, 23, 25, 53, 67, 69, 80, 81, 88, 110, 111, 135, 137, 139, 143, 161, 162, 389, 427,
-	443, 444, 445, 465, 514, 515, 543, 548, 554, 587, 631, 636, 646, 873, 990, 992, 993, 995,
-	1080, 1433, 1521, 1723, 1900, 2049, 2121, 2222, 2375, 2376, 2601, 2604, 3000, 3001, 3128,
-	3260, 3268, 3269, 3306, 3389, 3690, 4444, 4848, 5000, 5001, 5432, 5555, 5601, 5632, 5666,
-	5800, 5900, 5901, 5984, 6000, 6001, 6379, 6443, 6666, 7000, 7001, 7002, 7070, 7180, 7547,
-	7777, 8000, 8008, 8009, 8010, 8020, 8080, 8081, 8088, 8089, 8090, 8098, 8161, 8181, 8222,
-	8333, 8443, 8500, 8649, 8686, 8761, 8786, 8800, 8848, 8868, 8888, 8983, 9000, 9001, 9002,
-	9008, 9010, 9043, 9080, 9081, 9090, 9091, 9100, 9160, 9200, 9300, 9418, 9440, 9443, 9527,
-	9600, 9800, 9869, 9981, 9986, 9999, 10000, 10001, 10050, 10051, 1099, 11211, 15672, 18080,
-	18081, 19000, 20000, 20720, 20880, 22000, 22350, 23399, 26000, 27017, 28015, 28017, 3310,
-	50000, 50070, 56000, 61616, 63790,
-}
-
-// Top1000Ports 标准模式默认端口集：精选服务端口 + 自 1024 起顺序填充至 1000 个
-func Top1000Ports() []int {
-	top1000Once.Do(func() {
+// DefaultScanPorts 默认端口集（懒解析 + 排序去重，并发 worker 共用）
+func DefaultScanPorts() []int {
+	defaultPortsOnce.Do(func() {
 		seen := map[int]bool{}
-		out := make([]int, 0, 1000)
-		add := func(p int) {
-			if p > 0 && p < 65536 && !seen[p] && len(out) < 1000 {
-				seen[p] = true
-				out = append(out, p)
+		out := make([]int, 0, 800)
+		for _, part := range strings.Split(defaultPortsRaw, ",") {
+			p, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil || p < 1 || p > 65535 || seen[p] {
+				continue
 			}
-		}
-		for _, p := range servicePorts {
-			add(p)
-		}
-		for p := 1024; len(out) < 1000 && p < 65536; p++ {
-			add(p)
+			seen[p] = true
+			out = append(out, p)
 		}
 		sort.Ints(out)
-		top1000Cached = out
+		defaultPortsCached = out
 	})
-	return top1000Cached
+	return defaultPortsCached
+}
+
+// defaultCustomPorts 任务选择「自定义端口」且系统设置未保存时的内置默认值（38 个
+// Web/管理服务端口）；系统设置卡片手动保存后以保存值为准
+var defaultCustomPorts = []int{
+	80, 81, 82, 83, 85, 88, 443, 888, 3443, 4430, 4433, 4443, 5443,
+	7001, 8000, 8001, 8002, 8003, 8008, 8009, 8010,
+	8080, 8081, 8082, 8083, 8086, 8088, 8089, 8090,
+	8443, 8888, 9000, 9043, 9100, 9200, 9443, 9999, 10443,
+}
+
+// DefaultCustomPorts 内置默认自定义端口集（返回副本，防止调用方修改）
+func DefaultCustomPorts() []int {
+	out := make([]int, len(defaultCustomPorts))
+	copy(out, defaultCustomPorts)
+	return out
+}
+
+// DefaultCustomPortsSpec 内置默认自定义端口集的可解析字符串（逗号分隔）
+func DefaultCustomPortsSpec() string {
+	parts := make([]string, 0, len(defaultCustomPorts))
+	for _, p := range defaultCustomPorts {
+		parts = append(parts, strconv.Itoa(p))
+	}
+	return strings.Join(parts, ",")
 }
 
 // FullPorts 1-65535 全端口（深度模式默认）
@@ -59,14 +73,15 @@ func FullPorts() []int {
 }
 
 // DefaultPortsByMode 各模式默认端口集：
-// quick=常见端口（配置 top_ports）、standard=Top1000、deep=全端口；任务显式指定端口时覆盖
+// quick=常见端口（配置 top_ports）；standard/自定义（任务未填端口）=内置默认端口集；
+// deep=全端口。任务显式指定端口时由 ParsePorts 优先使用。
 func DefaultPortsByMode(mode string, topPorts []int) []int {
 	switch mode {
-	case "standard":
-		return Top1000Ports()
 	case "deep":
 		return FullPorts()
-	default:
+	case "quick":
 		return topPorts
+	default: // standard / custom / 其他：空端口范围时使用内置默认端口集
+		return DefaultScanPorts()
 	}
 }

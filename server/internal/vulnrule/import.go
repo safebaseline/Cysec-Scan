@@ -64,6 +64,12 @@ func ImportDirCollect(dir string, upsert func(Rule) (bool, error)) (*ImportResul
 			}
 			return nil
 		}
+		// 仅收录 nuclei 源规则：内置规则库（自研轻量匹配）已移除，xray/afrog 源规则
+		// 不再参与扫描，导入即拒收（POC 目录监控/模板源更新/导入目录统一走本入口）
+		if r.Source != "nuclei" {
+			res.SkippedSrc++
+			return nil
+		}
 		if !r.Supported {
 			res.Unsupported++
 		}
